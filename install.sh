@@ -13,6 +13,7 @@ fi
 ln -sfn "$PWD/skills/apply-edit" "$target"
 
 ptarget="$HOME/.config/opencode/plugins/apply-edit-router.ts"
+mkdir -p "$HOME/.config/opencode/plugins"
 if [ -e "$ptarget" ] && [ ! -L "$ptarget" ]; then
     echo "插件目标已存在且非软链，请先自行备份移除：$ptarget" >&2
     exit 1

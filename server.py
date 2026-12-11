@@ -90,6 +90,12 @@ def atomic_write(p: Path, data: bytes) -> None:
         raise
 
 
+def pick_content(msg) -> str:
+    """优先正文；llama-server 的 Qwen3 模板会把全部输出划进 reasoning_content（content 为空），
+    vLLM 等 reasoning 分离实现同理——双通道兜底。"""
+    return msg.content or getattr(msg, "reasoning_content", None) or ""
+
+
 def request_merge(original: str, edit_snippet: str) -> str:
     """调用本地推理服务，返回原始响应文本。"""
     # trust_env=False：本地端点不读代理环境变量（socks:// 等 scheme 会让 httpx 初始化即炸，
@@ -108,10 +114,7 @@ def request_merge(original: str, edit_snippet: str) -> str:
             },
         ],
     )
-    msg = resp.choices[0].message
-    # llama-server 的 Qwen3 模板会把全部输出划进 reasoning_content（content 为空）；
-    # vLLM 等推理分离实现同理——两处都取，优先正文
-    return msg.content or getattr(msg, "reasoning_content", None) or ""
+    return pick_content(resp.choices[0].message)
 
 
 def make_diff(path: str, old: str, new: str) -> str:

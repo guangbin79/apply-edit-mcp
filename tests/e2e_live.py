@@ -1,4 +1,4 @@
-"""真实协议往返 + 端到端 apply_edit 验证（需推理服务已启动）。
+"""真实推理链路验证（直调 server.apply_edit，不经 MCP/JSON-RPC 层；需推理服务已启动）。
 
 用法：./serve.sh（或 MODEL_PATH 模式）起服务后，在仓根执行 `uv run python tests/e2e_live.py`。
 验收：输出 APPLIED，验收通过，且 demo.py 内全部断言由 check_cmd 实跑通过。

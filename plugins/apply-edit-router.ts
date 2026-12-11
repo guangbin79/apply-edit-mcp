@@ -29,7 +29,12 @@ export default {
 
     const before = async (event) => {
       try {
-        if (String(event?.tool || "").toLowerCase() !== "edit") return;
+        const t = String(event?.tool || "").toLowerCase();
+        if (t.includes("apply_edit") || t.includes("apply-edit")) {
+          fails.delete(fileOf(event?.input ?? {}));  // 恢复路径：走了 apply_edit 即解锁连败锁
+          return;
+        }
+        if (t !== "edit") return;
         const a = event?.input ?? {};
         const file = fileOf(a);
         if (!file) return;
@@ -45,7 +50,7 @@ export default {
           log({ kind: "block-streak", file });
           throw new Error(
             `[apply-edit-router] ${file} 原生 edit 连续 ${MAX_FAILS} 次未命中：停止原样重试，` +
-            `改用 apply_edit（语义定位），或重读文件后再编辑。`,
+            `改用 apply_edit（语义定位；走一次 apply_edit 即解锁本文件）。`,
           );
         }
       } catch (e) {
@@ -59,8 +64,17 @@ export default {
         if (String(event?.tool || "").toLowerCase() !== "edit") return;
         const file = fileOf(event?.input ?? {});
         if (!file) return;
-        const out = String(event?.output?.output ?? event?.output ?? event?.result ?? "");
-        if (/not found|did not match|no exact match|未找到|未命中/i.test(out)) {
+        // stable 载荷（@opencode/plugin tool.d.ts）：{status:"completed",result:{output|content}} | {status:"error",error}
+        let text = "";
+        if (event?.status === "error") {
+          const err = event?.error;
+          text = typeof err === "string" ? err : JSON.stringify(err ?? {});
+        } else {
+          const r = event?.result ?? {};
+          text = String(r?.output ?? r?.content ?? "");
+        }
+        if (!text) return;  // 无输出可判（如 legacy after 只带 args）→ 保持现状不误清零
+        if (/not found|did not match|no exact match|未找到|未命中/i.test(text)) {
           fails.set(file, (fails.get(file) || 0) + 1);
           log({ kind: "edit-miss", file, streak: fails.get(file) });
         } else {
@@ -80,12 +94,13 @@ export default {
       }
       return;
     }
-    // legacy/dev 线：v1 钩子映射（memory.ts 同款形态）
+    // legacy/dev 线：v1 钩子映射（args 在第二参 output；after 无结果体，保持现状不误判）
     return {
-      "tool.execute.before": async (input) =>
-        before({ tool: input?.tool, input: input?.input ?? input?.args }),
+      "tool.execute.before": async (input, output) =>
+        before({ tool: input?.tool, input: output?.args ?? input?.input ?? input?.args }),
       "tool.execute.after": async (input, output) =>
-        after({ tool: input?.tool, input: input?.input ?? input?.args, output: output?.output }),
+        after({ tool: input?.tool, input: input?.input ?? input?.args, status: output?.status, result: output?.result, error: output?.error }),
     };
   },
 };
+
