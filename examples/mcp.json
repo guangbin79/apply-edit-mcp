@@ -1,0 +1,13 @@
+{
+  "mcp": {
+    "apply-edit": {
+      "type": "local",
+      "command": ["apply-edit-mcp"],
+      "enabled": true,
+      "environment": {
+        "APPLY_BASE_URL": "http://127.0.0.1:9931/v1",
+        "APPLY_MODEL": "local"
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apply-edit-mcp"
+version = "0.1.0"
+description = "Faithful code-edit applier (Osmosis-Apply) exposed as an MCP tool"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.0,<2",  # 2.x FastMCP 更名 MCPServer，API 不兼容，暂锁 1.x
+    "openai>=1.0",
+]
+
+[project.scripts]
+apply-edit-mcp = "server:main"
+
+[tool.setuptools]
+py-modules = ["server"]
