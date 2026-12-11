@@ -5,6 +5,8 @@ description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 a
 
 # apply-edit：编辑路由与格式契约
 
+> 硬门禁并存：`apply-edit-router` 插件会在原生 edit 超 40 行或同文件连续 2 次未命中时**强制阻断并改派本工具**（APPLY_ROUTER_OFF=1 豁免）。被拦不是故障，按本契约改走 apply_edit 即可。
+
 ## 路由规则（先选工具，再写内容）
 
 | 编辑形态 | 工具 |

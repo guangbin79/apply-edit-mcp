@@ -10,6 +10,11 @@
   ├─ 大文件/多hunk → apply_edit（本仓 MCP）→ llama.cpp:9931（Osmosis，GPU）
   │                    └─ check_cmd 非零 → 自动回滚
   └─ 非局部重构    → 整文件重写
+
+硬路由（apply-edit-router 插件，与提示词路由并存）：
+  原生 edit 超 40 行 / 同文件连续 2 次未命中 → 阻断并指引改派 apply_edit
+  路由事件写 /tmp/opencode/apply-edit-router/log.jsonl（影子模式数据源）
+  豁免 APPLY_ROUTER_OFF=1；插件改动须重启 opencode service 生效
 ```
 
 ## 安装
