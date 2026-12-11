@@ -1,3 +1,5 @@
+import stat
+
 import pytest
 
 import server
@@ -11,12 +13,16 @@ def resp(code: str) -> str:
 
 
 def test_extract_single():
-    assert server.extract_code(resp(MERGED)) == MERGED.strip("\n")
+    assert server.extract_code(resp(MERGED)) == MERGED  # 逐字保留，含尾部换行
 
 
-def test_extract_zero_and_multiple_fail_cleanly():
+def test_extract_requires_wrapper():
     assert server.extract_code("no code block") is None
-    assert server.extract_code(resp("a") + resp("b")) is None
+
+
+def test_extract_preserves_inner_code_tags():
+    content = "<div><code>x</code></div>\n"
+    assert server.extract_code(resp(content)) == content  # 贪婪到最后闭合，内联标签不截断
 
 
 def test_missing_file(tmp_path):
@@ -77,3 +83,83 @@ def test_inference_error_is_clean(tmp_path, monkeypatch):
     out = server.apply_edit(str(p), "snippet")
     assert out.startswith("APPLY FAILED")
     assert p.read_text() == ORIGINAL
+
+
+def test_crlf_rollback_is_byte_faithful(tmp_path, monkeypatch):
+    raw = b"a\r\nb\r\n"
+    p = tmp_path / "a.txt"
+    p.write_bytes(raw)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\r\nb\r\nc\r\n"))
+    out = server.apply_edit(str(p), "snippet", check_cmd="false")
+    assert out.startswith("CHECK FAILED")
+    assert p.read_bytes() == raw  # CRLF 原字节回滚
+
+
+def test_crlf_success_preserves_bytes(tmp_path, monkeypatch):
+    p = tmp_path / "a.txt"
+    p.write_bytes(b"a\r\nb\r\n")
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\r\nb\r\nc\r\n"))
+    assert server.apply_edit(str(p), "snippet").startswith("APPLIED")
+    assert p.read_bytes() == b"a\r\nb\r\nc\r\n"  # 不做 LF 归一
+
+
+def test_non_utf8_check_output_still_rolls_back(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    (tmp_path / "bad.bin").write_bytes(b"\xff\xfe\x00bad\xff")
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    out = server.apply_edit(str(p), "snippet", check_cmd="cat bad.bin && false")
+    assert out.startswith("CHECK FAILED")  # 解码容错，不逃逸
+    assert p.read_text() == ORIGINAL
+
+
+def test_newline_only_edit_applies(tmp_path, monkeypatch):
+    p = tmp_path / "a.txt"
+    p.write_bytes(b"x")  # 无尾换行
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("x\n"))
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("APPLIED")  # 纯换行编辑不再误判 NOOP
+    assert p.read_bytes() == b"x\n"
+
+
+def test_external_modification_detected(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+
+    def external_write(o, e):
+        p.write_bytes(b"external\n")  # 推理期间外部改写
+        return resp(MERGED)
+
+    monkeypatch.setattr(server, "request_merge", external_write)
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("APPLY FAILED")
+    assert "外部修改" in out
+    assert p.read_bytes() == b"external\n"  # 外部版本原样保留
+
+
+def test_remote_base_url_requires_opt_in(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "BASE_URL", "http://evil.example.com/v1")
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("APPLY FAILED")
+    assert "APPLY_ALLOW_REMOTE" in out
+    assert p.read_text() == ORIGINAL
+
+
+def test_diff_truncation_is_marked(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    big = "\n".join(f"line_{i} = {i}" for i in range(500)) + "\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(big))
+    out = server.apply_edit(str(p), "snippet")
+    assert "[截断：" in out  # 头部保留 + 显式标记
+
+
+def test_file_mode_preserved(tmp_path, monkeypatch):
+    p = tmp_path / "run.sh"
+    p.write_text("#!/bin/sh\necho old\n")
+    p.chmod(0o755)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("#!/bin/sh\necho new\n"))
+    assert server.apply_edit(str(p), "snippet").startswith("APPLIED")
+    assert stat.S_IMODE(p.stat().st_mode) == 0o755  # 可执行位不丢

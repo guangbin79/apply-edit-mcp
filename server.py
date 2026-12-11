@@ -1,15 +1,20 @@
 """apply-edit-mcp: 忠实转录型代码编辑工具（Osmosis-Apply 后端）。
 
-职责边界：只转录主模型已决策的编辑意图，不做任何代码决策。
-失败哲学：一切失败必须是干净失败（文件保持原样 + 明确报错），禁止静默错写。
+职责边界：只转录主模型已决策的编辑意图，不做任何代码决策（含换行/空白零改写）。
+失败哲学：一切失败必须是干净失败（原文件字节不变 + 明确报错），禁止静默错写。
+写盘保证：同目录临时文件 + os.replace 原子替换，写失败原文件构造性不动。
 """
 from __future__ import annotations
 
 import difflib
 import os
 import re
+import stat
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
+from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
 from openai import OpenAI
@@ -18,6 +23,7 @@ BASE_URL = os.environ.get("APPLY_BASE_URL", "http://127.0.0.1:9931/v1")
 MODEL = os.environ.get("APPLY_MODEL", "local")
 MAX_TOKENS = int(os.environ.get("APPLY_MAX_TOKENS", "8192"))
 CHECK_TIMEOUT = int(os.environ.get("APPLY_CHECK_TIMEOUT", "120"))
+DIFF_CLIP = 4000
 
 # Osmosis-Apply-1.7B 官方训练系统提示，勿改（分布外改写会降低转录保真率）
 SYSTEM_PROMPT = """
@@ -48,16 +54,39 @@ The merged code must be exact with no room for any errors. Make sure all whitesp
 Output the code wrapped in <code> tags.
 """
 
-CODE_RE = re.compile(r"<code>(.*?)</code>", re.DOTALL)
+# 贪婪到最后一个 </code>：文件内容自带内联 <code> 标签（HTML/MD/JSX）时不被截断
+CODE_RE = re.compile(r"<code>\n?(.*)</code>", re.DOTALL)
 mcp = FastMCP("apply-edit")
+
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(key: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(key, threading.Lock())
 
 
 def extract_code(response: str) -> str | None:
-    """从模型输出提取唯一 <code> 块；零个或多个都算干净失败。"""
-    matches = CODE_RE.findall(response)
-    if len(matches) != 1:
-        return None
-    return matches[0].strip("\n")
+    """提取 <code> 包裹内容，除包装后的一个换行外逐字保留（含尾部换行、CRLF、内联标签）。"""
+    m = CODE_RE.search(response)
+    return m.group(1) if m else None
+
+
+def atomic_write(p: Path, data: bytes) -> None:
+    """同目录临时文件 + os.replace：任何失败都不会留下半截目标文件。"""
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))  # 保留原权限位（0755 脚本不变 0600）
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def request_merge(original: str, edit_snippet: str) -> str:
@@ -89,55 +118,84 @@ def make_diff(path: str, old: str, new: str) -> str:
     )
 
 
+def clip_head(s: str, limit: int = DIFF_CLIP) -> str:
+    if len(s) <= limit:
+        return s
+    return s[:limit] + f"\n... [截断：共 {len(s)} 字符，仅显示前 {limit}；完整变更以文件/git diff 为准]"
+
+
+def clip_tail(s: str, limit: int = 2000) -> str:
+    if len(s) <= limit:
+        return s
+    return f"[截断：仅显示尾部 {limit}/{len(s)} 字符]\n" + s[-limit:]
+
+
 @mcp.tool()
 def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
     """把主模型产出的 lazy edit snippet 忠实应用到文件。
 
-    path: 目标文件绝对路径。edit_snippet: <edit> 格式的编辑片段（含上下文锚定行）。
+    path: 目标文件绝对路径（无工作区约束，信任边界在调用方，勿指向敏感文件）。
+    edit_snippet: <edit> 格式的编辑片段（含上下文锚定行）。
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
-    返回 unified diff + 验收结果；任何失败都不会改动原文件。
+    返回 unified diff（超长头部截断并显式标记）+ 验收结果；失败时原文件字节不变。
     """
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         return f"APPLY FAILED: 文件不存在 {p}"
     if not edit_snippet.strip():
         return "APPLY FAILED: edit_snippet 为空"
+    host = urlparse(BASE_URL).hostname or ""
+    if host not in ("127.0.0.1", "localhost", "::1") and os.environ.get("APPLY_ALLOW_REMOTE") != "1":
+        return (
+            f"APPLY FAILED: APPLY_BASE_URL 指向非本机 {host}，会把文件全文外发；"
+            "确认风险后设 APPLY_ALLOW_REMOTE=1，或改回本地端点"
+        )
     try:
-        original = p.read_text(encoding="utf-8")
+        raw = p.read_bytes()
+        original = raw.decode("utf-8")  # 字节解码，保留 CRLF，不做 universal-newlines 归一
     except (UnicodeDecodeError, OSError) as e:
         return f"APPLY FAILED: 读取失败 {e}"
 
-    try:
-        response = request_merge(original, edit_snippet)
-    except Exception as e:  # 推理服务不可用等，干净失败
-        return f"APPLY FAILED: 推理服务错误 {type(e).__name__}: {e}"
-
-    merged = extract_code(response)
-    if merged is None:
-        return "APPLY FAILED: 模型输出未含唯一 <code> 块（可能超长被截断），原文件未改动"
-    # shortcut: 预检仅覆盖格式与非空；锚定存在性深度校验待影子模式数据后升级
-    if merged == original.strip("\n"):
-        return "NOOP: 合并结果与原文件一致"
-    if not merged.endswith("\n"):
-        merged += "\n"
-
-    diff = make_diff(p.name, original, merged)
-    p.write_text(merged, encoding="utf-8")
-
-    if check_cmd:
+    with _lock_for(str(p)):  # 同文件串行，防并发丢失更新/回滚互抹
         try:
-            proc = subprocess.run(
-                check_cmd, shell=True, cwd=p.parent,
-                capture_output=True, text=True, timeout=CHECK_TIMEOUT,
-            )
-            ok, output = proc.returncode == 0, (proc.stdout + proc.stderr)[-2000:]
-        except subprocess.TimeoutExpired:
-            ok, output = False, f"check_cmd 超时（{CHECK_TIMEOUT}s）"
-        if not ok:
-            p.write_text(original, encoding="utf-8")  # 回滚
-            return f"CHECK FAILED: 已回滚，原文件未改动\n--- 验收输出 ---\n{output}\n--- 被回滚的 diff ---\n{diff[-4000:]}"
+            response = request_merge(original, edit_snippet)
+        except Exception as e:  # 推理服务不可用等，干净失败
+            return f"APPLY FAILED: 推理服务错误 {type(e).__name__}: {e}"
 
-    return f"APPLIED{'（未提供 check_cmd，请主模型评审下方 diff）' if not check_cmd else '，验收通过'}\n{diff[-4000:]}"
+        merged = extract_code(response)
+        if merged is None:
+            return "APPLY FAILED: 模型输出未含 <code> 包装（可能超长被截断），原文件未改动"
+        # shortcut: 预检仅覆盖包装格式；锚定存在性深度校验待影子模式数据后升级
+        if merged == original:
+            return "NOOP: 合并结果与原文件逐字一致"
+
+        diff = make_diff(p.name, original, merged)
+        try:
+            if p.read_bytes() != raw:  # 推理期间被外部修改，拒绝基于陈旧原文覆盖
+                return "APPLY FAILED: 文件在编辑期间被外部修改，原样保留外部版本，请重读后再试"
+            atomic_write(p, merged.encode("utf-8"))
+        except OSError as e:
+            return f"APPLY FAILED: 写盘失败 {e}（原子写，原文件未受影响）"
+
+        if check_cmd:
+            try:
+                proc = subprocess.run(
+                    check_cmd, shell=True, cwd=p.parent,
+                    capture_output=True, timeout=CHECK_TIMEOUT,  # bytes 捕获，防非 UTF-8 输出炸回滚
+                )
+                ok = proc.returncode == 0
+                output = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                # shortcut: 超时仅杀 shell 本体，孙进程可能泄漏；生产化时改进程组 kill
+                ok, output = False, f"check_cmd 超时（{CHECK_TIMEOUT}s）"
+            if not ok:
+                try:
+                    atomic_write(p, raw)  # 回滚写字节原文
+                except OSError as e:
+                    return f"CRITICAL: 验收失败且回滚写盘出错 {e}，请立即人工核对 {p}\n{clip_head(diff)}"
+                return f"CHECK FAILED: 已回滚，原文件字节不变\n--- 验收输出 ---\n{clip_tail(output)}\n--- 被回滚的 diff ---\n{clip_head(diff)}"
+
+        return f"APPLIED{'（未提供 check_cmd，请主模型评审下方 diff）' if not check_cmd else '，验收通过'}\n{clip_head(diff)}"
 
 
 def main() -> None:

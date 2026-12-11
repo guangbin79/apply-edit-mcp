@@ -34,10 +34,12 @@ hf auth login          # Osmosis-Apply-1.7B 是 gated 仓库，需接受条件
 ## 使用协议
 
 - 输入：`path`（绝对路径）+ `edit_snippet`（`// ... existing code ...` 折叠 + 上下文锚定行，详见 skill）+ 可选 `check_cmd`
-- 输出：`APPLIED` + unified diff（主模型应过目）；或 `APPLY FAILED` / `CHECK FAILED`（文件保证未动）
-- `check_cmd` 由**调用方**提供本项目的验收命令，工具自身不含任何项目 lint/测试知识（避免与 harness 既有门禁逻辑漂移）
+- 输出：`APPLIED` + unified diff（主模型应过目；超长仅显示头部并带 `[截断：…]` 标记）；或 `APPLIED` 外的 `NOOP`（逐字一致）；或 `APPLY FAILED` / `CHECK FAILED`（**原文件字节不变**，原子写 + 字节级回滚保证）
+- 转录零改写：换行、空白、CRLF 逐字保留，工具不做任何归一化
+- `check_cmd` 由**调用方**提供本项目的验收命令，工具自身不含任何项目 lint/测试知识（避免与 harness 既有门禁逻辑漂移）；check 输出非 UTF-8 时容错解码，不影响回滚
+- 信任边界：`path` 无工作区约束（调用方负责，勿指敏感文件）；同文件调用串行化，编辑期间被外部修改会干净失败而非覆盖
 
-环境变量：`APPLY_BASE_URL`、`APPLY_MODEL`、`APPLY_MAX_TOKENS`（默认 8192）、`APPLY_CHECK_TIMEOUT`（默认 120s）。
+环境变量：`APPLY_BASE_URL`、`APPLY_MODEL`、`APPLY_MAX_TOKENS`（默认 8192）、`APPLY_CHECK_TIMEOUT`（默认 120s）、`APPLY_ALLOW_REMOTE`（默认关：BASE_URL 指向非本机时拒绝执行——**远端端点会收到文件全文**，确认风险后设 `=1`）。
 
 ## 测试与分阶段上线
 
@@ -53,4 +55,10 @@ uv run --with pytest pytest -q     # 单元测试（mock 推理后端）
 
 - 预检仅覆盖输出格式；锚定存在性深度校验（anchor-and-verify）待影子数据后升级（见 server.py `shortcut` 注释）
 - 输出超过 `APPLY_MAX_TOKENS` 会截断为干净失败，大文件请拆 hunk 或整文件重写
+- check 超时仅杀 shell 本体，孙进程可能泄漏（`shortcut` 注释，生产化改进程组 kill）
+- 原子写 + 同文件锁覆盖进程内并发；外部进程在落盘与回滚之间写入的残留竞态不防（调用方纪律兑底）
 - Osmosis 的公开分数（commitpackft exactness 0.980）是专项口径，对本项目的迁移性必须 A/B 验证
+
+## 路线图（触发条件驱动，不提前实现）
+
+- **显存分时**（参考 silicon-memory ModelSlot 思想）：serve.sh 当前常驻 ~4GB。若与其他本地模型争卡实测 OOM，再加 lazy 加载 + 空闲驱逐（首次请求拉起 llama-server、闲置自动退出）。本仓是进程外服务拓扑，silicon-memory 的 CUDA 熔断/INFER_LOCK 属 in-process llama.cpp 并发问题，不需照搬；其 fail-open 语义已由「APPLY FAILED → 回退原生 edit」路由承接

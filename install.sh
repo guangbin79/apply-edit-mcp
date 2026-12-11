@@ -5,7 +5,12 @@ cd "$(dirname "$0")"
 
 uv tool install --force .
 mkdir -p "$HOME/.config/opencode/skills"
-ln -sfn "$PWD/skills/apply-edit" "$HOME/.config/opencode/skills/apply-edit"
+target="$HOME/.config/opencode/skills/apply-edit"
+if [ -e "$target" ] && [ ! -L "$target" ]; then
+    echo "目标已存在且非软链，为避免覆盖请先自行备份移除：$target" >&2
+    exit 1
+fi
+ln -sfn "$PWD/skills/apply-edit" "$target"
 
 echo "✓ apply-edit-mcp 命令已安装"
 echo "✓ skill 已链接到 ~/.config/opencode/skills/apply-edit"

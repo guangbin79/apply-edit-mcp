@@ -25,6 +25,7 @@ description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 a
 ## 调用约定
 
 - `path` 用绝对路径；**尽量带 `check_cmd`**（调用方项目的验收命令，如 `ruff check <file>`、`bash -n <file>`、项目测试），工具会在非零时自动回滚
-- 返回以 `APPLIED` 开头：读一遍返回的 diff 确认转录无偏移，再继续
-- 返回 `APPLY FAILED` / `CHECK FAILED`：文件保证未改动；按路由表回退，**不要原样重试第三次**
-- `NOOP`：说明片段没产生实际变更，检查你的编辑意图
+- 信任边界：`path` 无工作区约束，指向哪里由你负责，勿指敏感文件；`check_cmd` 以 shell 执行，只放 lint/测试类命令
+- 返回以 `APPLIED` 开头：读一遍返回的 diff 确认转录无偏移，再继续（diff 超长时仅显示头部并带 `[截断：…]` 标记，完整变更以文件/git diff 为准）
+- 转录零改写：换行/空白/CRLF 逐字保留；`NOOP` 表示合并结果与原文件逐字一致，若你意图仅改首尾换行而收到 NOOP，说明模型没产出该变更
+- 返回 `APPLY FAILED` / `CHECK FAILED`：文件保证字节不变；按路由表回退，**不要原样重试第三次**
