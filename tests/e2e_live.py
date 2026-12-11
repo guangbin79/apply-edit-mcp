@@ -1,7 +1,7 @@
 """真实推理链路验证（直调 server.apply_edit，不经 MCP/JSON-RPC 层；需推理服务已启动）。
 
 用法：./serve.sh（或 MODEL_PATH 模式）起服务后，在仓根执行 `uv run python tests/e2e_live.py`。
-验收：输出 APPLIED，验收通过，且 demo.py 内全部断言由 check_cmd 实跑通过。
+验收：输出 [apply-edit-mcp] APPLIED，验收通过，且 demo.py 内全部断言由 check_cmd 实跑通过。
 """
 import subprocess
 import sys
@@ -69,5 +69,5 @@ t0 = time.time()
 out = server.apply_edit(str(demo), snippet, check_cmd=f"python3 {demo}")
 print(f"ELAPSED: {time.time()-t0:.1f}s")
 print(out)
-assert out.startswith("APPLIED"), "端到端验证失败"
+assert out.startswith("[apply-edit-mcp] APPLIED"), "端到端验证失败"
 print("E2E PASS")

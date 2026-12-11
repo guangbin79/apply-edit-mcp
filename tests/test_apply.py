@@ -28,13 +28,13 @@ def test_extract_preserves_inner_code_tags():
 
 def test_missing_file(tmp_path):
     out = server.apply_edit(str(tmp_path / "nope.py"), "x")
-    assert out.startswith("APPLY FAILED")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
 
 
 def test_empty_snippet(tmp_path):
     p = tmp_path / "a.py"
     p.write_text(ORIGINAL)
-    assert server.apply_edit(str(p), "  ").startswith("APPLY FAILED")
+    assert server.apply_edit(str(p), "  ").startswith("[apply-edit-mcp] APPLY FAILED")
     assert p.read_text() == ORIGINAL
 
 
@@ -42,7 +42,7 @@ def test_noop(tmp_path, monkeypatch):
     p = tmp_path / "a.py"
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp(ORIGINAL))
-    assert server.apply_edit(str(p), "snippet").startswith("NOOP")
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] NOOP")
 
 
 def test_success_writes_and_returns_diff(tmp_path, monkeypatch):
@@ -50,7 +50,7 @@ def test_success_writes_and_returns_diff(tmp_path, monkeypatch):
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
     out = server.apply_edit(str(p), "snippet")
-    assert out.startswith("APPLIED")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
     assert "+    return 42" in out
     assert p.read_text() == MERGED
 
@@ -60,7 +60,7 @@ def test_check_failure_rolls_back(tmp_path, monkeypatch):
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
     out = server.apply_edit(str(p), "snippet", check_cmd="false")
-    assert out.startswith("CHECK FAILED")
+    assert out.startswith("[apply-edit-mcp] CHECK FAILED")
     assert p.read_text() == ORIGINAL  # 字节级回滚
 
 
@@ -82,7 +82,7 @@ def test_inference_error_is_clean(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "request_merge", boom)
     out = server.apply_edit(str(p), "snippet")
-    assert out.startswith("APPLY FAILED")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
     assert p.read_text() == ORIGINAL
 
 
@@ -92,7 +92,7 @@ def test_crlf_rollback_is_byte_faithful(tmp_path, monkeypatch):
     p.write_bytes(raw)
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\r\nb\r\nc\r\n"))
     out = server.apply_edit(str(p), "snippet", check_cmd="false")
-    assert out.startswith("CHECK FAILED")
+    assert out.startswith("[apply-edit-mcp] CHECK FAILED")
     assert p.read_bytes() == raw  # CRLF 原字节回滚
 
 
@@ -100,7 +100,7 @@ def test_crlf_success_preserves_bytes(tmp_path, monkeypatch):
     p = tmp_path / "a.txt"
     p.write_bytes(b"a\r\nb\r\n")
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\r\nb\r\nc\r\n"))
-    assert server.apply_edit(str(p), "snippet").startswith("APPLIED")
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
     assert p.read_bytes() == b"a\r\nb\r\nc\r\n"  # 不做 LF 归一
 
 
@@ -110,7 +110,7 @@ def test_non_utf8_check_output_still_rolls_back(tmp_path, monkeypatch):
     (tmp_path / "bad.bin").write_bytes(b"\xff\xfe\x00bad\xff")
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
     out = server.apply_edit(str(p), "snippet", check_cmd="cat bad.bin && false")
-    assert out.startswith("CHECK FAILED")  # 解码容错，不逃逸
+    assert out.startswith("[apply-edit-mcp] CHECK FAILED")  # 解码容错，不逃逸
     assert p.read_text() == ORIGINAL
 
 
@@ -119,7 +119,7 @@ def test_newline_only_edit_applies(tmp_path, monkeypatch):
     p.write_bytes(b"x")  # 无尾换行
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("x\n"))
     out = server.apply_edit(str(p), "snippet")
-    assert out.startswith("APPLIED")  # 纯换行编辑不再误判 NOOP
+    assert out.startswith("[apply-edit-mcp] APPLIED")  # 纯换行编辑不再误判 NOOP
     assert p.read_bytes() == b"x\n"
 
 
@@ -133,7 +133,7 @@ def test_external_modification_detected(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "request_merge", external_write)
     out = server.apply_edit(str(p), "snippet")
-    assert out.startswith("APPLY FAILED")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
     assert "外部修改" in out
     assert p.read_bytes() == b"external\n"  # 外部版本原样保留
 
@@ -143,7 +143,7 @@ def test_remote_base_url_requires_opt_in(tmp_path, monkeypatch):
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "BASE_URL", "http://evil.example.com/v1")
     out = server.apply_edit(str(p), "snippet")
-    assert out.startswith("APPLY FAILED")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
     assert "APPLY_ALLOW_REMOTE" in out
     assert p.read_text() == ORIGINAL
 
@@ -154,7 +154,7 @@ def test_conflict_residue_clean_fails(tmp_path, monkeypatch):
     residue = "a\n<<<<<<< HEAD\nours\nb\n"
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp(residue))
     out = server.apply_edit(str(p), "s")
-    assert out.startswith("APPLY FAILED") and "冲突标记" in out
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "冲突标记" in out
     assert p.read_text().startswith("a\n<<<<<<< HEAD")  # 原样回滚
 
 
@@ -163,7 +163,7 @@ def test_conflict_resolved_passes(tmp_path, monkeypatch):
     p.write_text("a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\nb\n")
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\nfused\nb\n"))
     out = server.apply_edit(str(p), "s")
-    assert out.startswith("APPLIED")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
     assert p.read_text() == "a\nfused\nb\n"
 
 
@@ -187,5 +187,30 @@ def test_file_mode_preserved(tmp_path, monkeypatch):
     p.write_text("#!/bin/sh\necho old\n")
     p.chmod(0o755)
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("#!/bin/sh\necho new\n"))
-    assert server.apply_edit(str(p), "snippet").startswith("APPLIED")
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
     assert stat.S_IMODE(p.stat().st_mode) == 0o755  # 可执行位不丢
+
+
+def _audit_line(capsys) -> str:
+    return capsys.readouterr().err.strip().splitlines()[-1]
+
+
+def test_trace_prefix_and_stderr_audit(tmp_path, monkeypatch, capsys):
+    # 成功路：结果前缀统一 + stderr 审计行五字段齐全
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    out = server.apply_edit(str(p), "snippet", check_cmd="true")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    line = _audit_line(capsys)
+    assert line.startswith("[apply-edit-mcp] ")
+    for field in ("ts=", "dur=", f"path={p}", "check_cmd='true'", "outcome=APPLIED"):
+        assert field in line
+
+
+def test_trace_covers_failure_path(tmp_path, capsys):
+    # 失败路：审计行照样落（早退出口也留痕）
+    out = server.apply_edit(str(tmp_path / "nope.py"), "x")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
+    line = _audit_line(capsys)
+    assert "outcome=APPLY FAILED" in line and f"path={tmp_path / 'nope.py'}" in line

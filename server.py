@@ -11,8 +11,10 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -151,8 +153,27 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
     path: 目标文件绝对路径（无工作区约束，信任边界在调用方，勿指向敏感文件）。
     edit_snippet: <edit> 格式的编辑片段（含上下文锚定行）。
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
-    返回 unified diff（超长头部截断并显式标记）+ 验收结果；失败时原文件字节不变。
+    返回统一带 [apply-edit-mcp] 前缀的 unified diff（超长头部截断并显式标记）+ 验收结果；
+    失败时原文件字节不变。每次调用向 stderr 写一行审计（ts/dur/path/check_cmd/outcome）。
     """
+    t0 = time.monotonic()
+    result = _apply_edit(path, edit_snippet, check_cmd)
+    outcome = next(
+        (k for k in ("APPLY FAILED", "CHECK FAILED", "CRITICAL", "NOOP", "APPLIED") if result.startswith(k)),
+        "UNKNOWN",
+    )
+    dur = time.monotonic() - t0
+    print(
+        f"[apply-edit-mcp] ts={time.strftime('%Y-%m-%dT%H:%M:%S%z')} dur={dur:.3f}s"
+        f" path={path} check_cmd={check_cmd!r} outcome={outcome}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return f"[apply-edit-mcp] {result}"
+
+
+def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
+    """apply_edit 实现体；前缀与审计在外层薄壳统一加，保证所有出口无遗漏。"""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         return f"APPLY FAILED: 文件不存在 {p}"
