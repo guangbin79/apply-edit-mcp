@@ -26,9 +26,11 @@ git clone <本仓> && cd apply-edit-mcp
 ```bash
 # 任选其一安装 llama.cpp（需 CUDA 构建以用 GPU）
 # Arch: sudo pacman -S llama.cpp ；或源码 cmake -B build -DGGML_CUDA=ON && cmake --build build
-hf auth login          # Osmosis-Apply-1.7B 是 gated 仓库，需接受条件
-./serve.sh             # F16 GPU 全量卸载，约 4GB 显存，端口 9931
-# 显存紧张：QUANT=Q4_K_M ./serve.sh（约 1.2GB）
+hf auth login          # Osmosis-Apply-1.7B 是 gated 仓库，需接受条件（仅首次下载需要）
+./serve.sh             # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显存，端口 9931（需 OpenSSL 构建 + HF_TOKEN）
+# 显存紧张：QUANT=Q4_K_M ./serve.sh（约 1.2GB；QUANT 仅在线模式有效）
+# 新机器免 token：MODEL_PATH=/path/to.gguf ./serve.sh（拷贝 gguf 即可，Apache-2.0 可自由拷贝）
+#   MODEL_PATH 模式默认纯 CPU；GPU 构建下用 GPU_LAYERS=99 MODEL_PATH=... ./serve.sh 启用 GPU
 ```
 
 ## 使用协议
