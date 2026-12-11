@@ -1,4 +1,5 @@
 import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -145,6 +146,31 @@ def test_remote_base_url_requires_opt_in(tmp_path, monkeypatch):
     assert out.startswith("APPLY FAILED")
     assert "APPLY_ALLOW_REMOTE" in out
     assert p.read_text() == ORIGINAL
+
+
+def test_conflict_residue_clean_fails(tmp_path, monkeypatch):
+    p = tmp_path / "c.txt"
+    p.write_text("a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\nb\n")
+    residue = "a\n<<<<<<< HEAD\nours\nb\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(residue))
+    out = server.apply_edit(str(p), "s")
+    assert out.startswith("APPLY FAILED") and "冲突标记" in out
+    assert p.read_text().startswith("a\n<<<<<<< HEAD")  # 原样回滚
+
+
+def test_conflict_resolved_passes(tmp_path, monkeypatch):
+    p = tmp_path / "c.txt"
+    p.write_text("a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\nb\n")
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\nfused\nb\n"))
+    out = server.apply_edit(str(p), "s")
+    assert out.startswith("APPLIED")
+    assert p.read_text() == "a\nfused\nb\n"
+
+
+def test_pick_content_fallback():
+    assert server.pick_content(SimpleNamespace(content="正文", reasoning_content="思考")) == "正文"
+    assert server.pick_content(SimpleNamespace(content="", reasoning_content="<code>x</code>")) == "<code>x</code>"
+    assert server.pick_content(SimpleNamespace(content="", reasoning_content=None)) == ""
 
 
 def test_diff_truncation_is_marked(tmp_path, monkeypatch):
