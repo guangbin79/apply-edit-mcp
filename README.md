@@ -71,8 +71,22 @@ uv run --with pytest pytest -q     # 单元测试（mock 推理后端）
 uv run python tests/e2e_live.py    # 端到端（需 serve.sh 已启动；真实模型转录+断言验收）
 ```
 
-实测基线（2026-12-11，RTX 5070 机器 CPU 构建 + Q4_K_M）：单次 apply 约 5–7 秒，官方 binary_search 样例一次通过。
+实测基线（2026-12-11，RTX 5070 机器）：GPU（Q4_K_M 全层卸载）255 tok/s、单次 apply 约 5–7 秒；CPU 构建 39 tok/s。官方 binary_search 样例一次通过。
 注意：llama-server 的 Qwen3 模板会把输出划进 `reasoning_content`，server.py 已做双通道兼容；本地客户端 `trust_env=False` 不读代理 env。
+
+### GPU 推理（llama_cpp.server 共享模式，零系统安装）
+
+复用 silicon-memory venv 的 CUDA 版 llama_cpp wheel（自带 libggml-cuda + runtime，无需系统 toolkit），只补装 web 层依赖：
+
+```bash
+uv venv .gpu-venv --python 3.12
+ln -sfn ~/silicon-memory/server/venv/lib/python3.12/site-packages/llama_cpp .gpu-venv/lib/python3.12/site-packages/llama_cpp
+uv pip install --python .gpu-venv/bin/python uvicorn fastapi pydantic-settings sse-starlette starlette-context diskcache jinja2 numpy
+.gpu-venv/bin/python -m llama_cpp.server --model ~/.cache/llama-models/osmosis-mcp-1.7b.Q4_K_M.gguf \
+    --n_gpu_layers -1 --n_ctx 16384 --host 127.0.0.1 --port 9931
+```
+
+llama_cpp.server 与 C 版 llama-server 的差异/坑：**无 `/health` 端点**（就绪探针用 `/v1/models`）；**`n_ctx` 默认 2048**（模型训练 40960，不调大则大文件 400）；显存约 1.7GB（Q4_K_M + n_ctx 16384），可与 silicon-memory 常驻模型共存。
 
 1. **离线 A/B**：收集 20 次真实编辑（含 1 个大文件多 hunk 难例），Osmosis vs Relace Apply 3 vs 原生 edit，指标 = 编译/测试一次通过率
 2. **影子模式**：apply 跑但不落盘，与原生 edit 结果比对，攒成功率
@@ -82,6 +96,7 @@ uv run python tests/e2e_live.py    # 端到端（需 serve.sh 已启动；真实
 
 - 预检仅覆盖输出格式；锚定存在性深度校验（anchor-and-verify）待影子数据后升级（见 server.py `shortcut` 注释）
 - 输出超过 `APPLY_MAX_TOKENS` 会截断为干净失败，大文件请拆 hunk 或整文件重写
+- **单次合并可靠上限约 40 行量级**（1.7B Q4 实测：42 行结构化插入两次产生残段；40 行阈值无意中就是该包络）——更大的插入拆成多次顺序 apply，或整文件重写
 - check 超时仅杀 shell 本体，孙进程可能泄漏（`shortcut` 注释，生产化改进程组 kill）
 - 原子写 + 同文件锁覆盖进程内并发；外部进程在落盘与回滚之间写入的残留竞态不防（调用方纪律兑底）
 - Osmosis 的公开分数（commitpackft exactness 0.980）是专项口径，对本项目的迁移性必须 A/B 验证

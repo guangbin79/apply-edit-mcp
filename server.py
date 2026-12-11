@@ -57,8 +57,10 @@ Output the code wrapped in <code> tags.
 
 # 贪婪到最后一个 </code>：文件内容自带内联 <code> 标签（HTML/MD/JSX）时不被截断
 CODE_RE = re.compile(r"<code>\n?(.*)</code>", re.DOTALL)
-# git 冲突标记：行首 7 符号 + 空格或行尾（=======$ 允许纯分隔线）
-CONFLICT_RE = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.MULTILINE)
+# git 冲突标记：行首（允许缩进）7 符号 + 空格或行尾（\r? 容忍 CRLF；=======$ 允许纯分隔线）
+# 武装判定只认 <<< 或 >>>（setext markdown 的孤立 ======= 不触发门，防误拦文档）
+ARM_RE = re.compile(r"^[ \t]*(<{7}|>{7})( |\r?$)", re.MULTILINE)
+RESIDUE_RE = re.compile(r"^[ \t]*(<{7}|={7}|>{7})( |\r?$)", re.MULTILINE)
 mcp = FastMCP("apply-edit")
 
 _locks: dict[str, threading.Lock] = {}
@@ -181,10 +183,11 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
         if merged == original:
             return "NOOP: 合并结果与原文件逐字一致"
 
-        # 冲突解决场景反射：原文为冲突态而结果仍残留标记 → 干净失败（防标记入库，PR #328 同类事故）
-        if CONFLICT_RE.search(original) and CONFLICT_RE.search(merged):
+        # 冲突标记反射（双向）：任何方向残留 <<< 或 >>> → 干净失败；孤立 ======= 仅在
+        # 原文为冲突态（武装）时视为残留。文档演示类标记请走小段原生编辑。
+        if RESIDUE_RE.search(merged) and (ARM_RE.search(merged) or ARM_RE.search(original)):
             return (
-                "APPLY FAILED: 原文件为冲突态而合并结果仍残留冲突标记（<<<<<<< / ======= / >>>>>>>）。"
+                "APPLY FAILED: 合并结果仍残留冲突标记（<<<<<<< / >>>>>>>，或冲突态下的 =======）。"
                 "请给出完全消解冲突后的完整内容重试；确需保留此类标记示例（如文档演示），改用小段原生编辑。"
             )
 

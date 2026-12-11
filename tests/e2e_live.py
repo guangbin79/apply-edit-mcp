@@ -14,12 +14,12 @@ BASE = "http://127.0.0.1:9931"
 
 for _ in range(40):
     try:
-        urllib.request.urlopen(BASE + "/health", timeout=2)
+        urllib.request.urlopen(BASE + "/v1/models", timeout=2)
         break
     except Exception:
         time.sleep(3)
 else:
-    sys.exit("SERVER NOT READY：先启动 ./serve.sh")
+    sys.exit("SERVER NOT READY：先启动推理服务（serve.sh 或 GPU_PY，见 README）")
 print("SERVER READY", flush=True)
 
 sys.path.insert(0, str(ROOT))
