@@ -204,7 +204,7 @@ def test_trace_prefix_and_stderr_audit(tmp_path, monkeypatch, capsys):
     assert out.startswith("[apply-edit-mcp] APPLIED")
     line = _audit_line(capsys)
     assert line.startswith("[apply-edit-mcp] ")
-    for field in ("ts=", "dur=", f"path={p}", "check_cmd='true'", "outcome=APPLIED"):
+    for field in ("ts=", "dur=", f"path={str(p)!r}", "check_cmd='true'", "outcome=APPLIED"):
         assert field in line
 
 
@@ -213,4 +213,27 @@ def test_trace_covers_failure_path(tmp_path, capsys):
     out = server.apply_edit(str(tmp_path / "nope.py"), "x")
     assert out.startswith("[apply-edit-mcp] APPLY FAILED")
     line = _audit_line(capsys)
-    assert "outcome=APPLY FAILED" in line and f"path={tmp_path / 'nope.py'}" in line
+    assert "outcome=APPLY FAILED" in line and f"path={str(tmp_path / 'nope.py')!r}" in line
+
+
+def test_trace_covers_exception_path(tmp_path, monkeypatch, capsys):
+    # 异常逃逸：留痕 outcome=ERROR 后原样上抛
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+
+    def boom(path, snippet, check_cmd):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "_apply_edit", boom)
+    with pytest.raises(RuntimeError):
+        server.apply_edit(str(p), "snippet")
+    assert "outcome=ERROR" in _audit_line(capsys)
+
+
+def test_trace_path_is_repr_escaped(tmp_path, capsys):
+    # 换行 path 经 repr 转义保持单行，不产生可伪造的第二行审计
+    server.apply_edit(f"{tmp_path}/x\n[apply-edit-mcp] ts=FAKE dur=0s path=/etc/shadow outcome=APPLIED", "s")
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1  # 恰一行审计
+    assert "\\n" in err  # 换行被 repr 成字面 \n，未拆行
+    assert err.strip().endswith("outcome=APPLY FAILED")  # 记录只以真实 outcome 收尾

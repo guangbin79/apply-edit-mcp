@@ -146,6 +146,15 @@ def clip_tail(s: str, limit: int = 2000) -> str:
     return f"[截断：仅显示尾部 {limit}/{len(s)} 字符]\n" + s[-limit:]
 
 
+def _audit(path: str, check_cmd: str, outcome: str, dur: float) -> None:
+    """stderr 单行审计（trace）；整行含换行一次 write，多线程下不串行交叠。"""
+    sys.stderr.write(
+        f"[apply-edit-mcp] ts={time.strftime('%Y-%m-%dT%H:%M:%S%z')} dur={dur:.3f}s"
+        f" path={path!r} check_cmd={check_cmd!r} outcome={outcome}\n"
+    )
+    sys.stderr.flush()
+
+
 @mcp.tool()
 def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
     """把主模型产出的 lazy edit snippet 忠实应用到文件。
@@ -157,18 +166,16 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
     失败时原文件字节不变。每次调用向 stderr 写一行审计（ts/dur/path/check_cmd/outcome）。
     """
     t0 = time.monotonic()
-    result = _apply_edit(path, edit_snippet, check_cmd)
+    try:
+        result = _apply_edit(path, edit_snippet, check_cmd)
+    except Exception:  # 异常逃逸也留痕（契约＝每次调用一行），落痕后原样上抛
+        _audit(path, check_cmd, "ERROR", time.monotonic() - t0)
+        raise
     outcome = next(
         (k for k in ("APPLY FAILED", "CHECK FAILED", "CRITICAL", "NOOP", "APPLIED") if result.startswith(k)),
         "UNKNOWN",
     )
-    dur = time.monotonic() - t0
-    print(
-        f"[apply-edit-mcp] ts={time.strftime('%Y-%m-%dT%H:%M:%S%z')} dur={dur:.3f}s"
-        f" path={path} check_cmd={check_cmd!r} outcome={outcome}",
-        file=sys.stderr,
-        flush=True,
-    )
+    _audit(path, check_cmd, outcome, time.monotonic() - t0)
     return f"[apply-edit-mcp] {result}"
 
 
