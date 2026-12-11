@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
 from openai import OpenAI
+import httpx
 
 BASE_URL = os.environ.get("APPLY_BASE_URL", "http://127.0.0.1:9931/v1")
 MODEL = os.environ.get("APPLY_MODEL", "local")
@@ -91,7 +92,10 @@ def atomic_write(p: Path, data: bytes) -> None:
 
 def request_merge(original: str, edit_snippet: str) -> str:
     """调用本地推理服务，返回原始响应文本。"""
-    client = OpenAI(base_url=BASE_URL, api_key="local", timeout=300)
+    # trust_env=False：本地端点不读代理环境变量（socks:// 等 scheme 会让 httpx 初始化即炸，
+    # 且本地推理流量本就不该走代理）
+    http = httpx.Client(trust_env=False, timeout=300)
+    client = OpenAI(base_url=BASE_URL, api_key="local", http_client=http)
     resp = client.chat.completions.create(
         model=MODEL,
         temperature=0,
@@ -104,7 +108,10 @@ def request_merge(original: str, edit_snippet: str) -> str:
             },
         ],
     )
-    return resp.choices[0].message.content or ""
+    msg = resp.choices[0].message
+    # llama-server 的 Qwen3 模板会把全部输出划进 reasoning_content（content 为空）；
+    # vLLM 等推理分离实现同理——两处都取，优先正文
+    return msg.content or getattr(msg, "reasoning_content", None) or ""
 
 
 def make_diff(path: str, old: str, new: str) -> str:

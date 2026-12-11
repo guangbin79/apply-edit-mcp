@@ -52,7 +52,11 @@ hf auth login          # Osmosis-Apply-1.7B 是 gated 仓库，需接受条件�
 
 ```bash
 uv run --with pytest pytest -q     # 单元测试（mock 推理后端）
+uv run python tests/e2e_live.py    # 端到端（需 serve.sh 已启动；真实模型转录+断言验收）
 ```
+
+实测基线（2026-12-11，RTX 5070 机器 CPU 构建 + Q4_K_M）：单次 apply 约 5–7 秒，官方 binary_search 样例一次通过。
+注意：llama-server 的 Qwen3 模板会把输出划进 `reasoning_content`，server.py 已做双通道兼容；本地客户端 `trust_env=False` 不读代理 env。
 
 1. **离线 A/B**：收集 20 次真实编辑（含 1 个大文件多 hunk 难例），Osmosis vs Relace Apply 3 vs 原生 edit，指标 = 编译/测试一次通过率
 2. **影子模式**：apply 跑但不落盘，与原生 edit 结果比对，攒成功率
