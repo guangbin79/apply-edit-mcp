@@ -1,6 +1,8 @@
 import stat
 from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 
 import server
@@ -237,3 +239,90 @@ def test_trace_path_is_repr_escaped(tmp_path, capsys):
     assert err.count("\n") == 1  # 恰一行审计
     assert "\\n" in err  # 换行被 repr 成字面 \n，未拆行
     assert err.strip().endswith("outcome=APPLY FAILED")  # 记录只以真实 outcome 收尾
+
+
+def _mock_client(handler, _real=httpx.Client):
+    # _real 经默认参数在 def 时快照真身，防循环内二次包装已补丁的 Client
+    return lambda **kw: _real(transport=httpx.MockTransport(handler), **kw)
+
+
+def _conn_env(tmp_path, monkeypatch, alive):
+    def boom(o, e):
+        raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:1/v1"))
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", boom)
+    monkeypatch.setattr(server, "backend_alive", lambda timeout=3.0: alive)
+    monkeypatch.setattr(server, "APPLY_START_UNIT", "")  # 隔离：不走真实 systemctl
+    fatal = []
+    monkeypatch.setattr(server, "_arm_fatal_exit", lambda: fatal.append(1))
+    return server.apply_edit(str(p), "snippet"), fatal, p
+
+
+def test_backend_alive_false_on_dead_port(monkeypatch):
+    monkeypatch.setattr(server, "BASE_URL", "http://127.0.0.1:1/v1")
+    assert server.backend_alive() is False
+
+
+def test_backend_alive_true_on_models_200(monkeypatch):
+    def handler(request):
+        assert request.url.path.endswith("/models")
+        return httpx.Response(200, json={"data": []})
+    monkeypatch.setattr(server.httpx, "Client", _mock_client(handler))
+    assert server.backend_alive() is True
+
+
+def test_backend_alive_false_on_non_2xx(monkeypatch):
+    for status in (302, 404, 500):
+        monkeypatch.setattr(server.httpx, "Client", _mock_client(lambda req, s=status: httpx.Response(s)))
+        assert server.backend_alive() is False
+
+
+def test_backend_alive_retries_within_attempts(monkeypatch):
+    # B1 回归：拉起后冷启动留窗——attempts 内前两次 500、第三次 200，须重试到活
+    hits = []
+    monkeypatch.setattr(server.httpx, "Client", _mock_client(lambda req: httpx.Response(200 if hits.append(1) or len(hits) > 2 else 500)))
+    monkeypatch.setattr(server, "RESTART_GRACE", 0.0)
+    assert server.backend_alive(attempts=3) is True and len(hits) == 3
+
+
+def test_connection_error_dead_backend_arms_fatal_exit(tmp_path, monkeypatch):
+    out, fatal, p = _conn_env(tmp_path, monkeypatch, alive=False)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED: 推理服务不可达")
+    assert fatal == [1] and p.read_text() == ORIGINAL
+
+
+def test_connection_error_live_backend_stays_up(tmp_path, monkeypatch):
+    out, fatal, p = _conn_env(tmp_path, monkeypatch, alive=True)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED: 推理服务错误")
+    assert not fatal and p.read_text() == ORIGINAL
+
+
+def test_startup_gate_dead_backend_refuses(monkeypatch):
+    sp_run, mcp_run = [], []
+    monkeypatch.setattr(server, "RESTART_GRACE", 0.0)
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: sp_run.append(a))
+    monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: False)
+    monkeypatch.setattr(server, "APPLY_START_UNIT", "")
+    with pytest.raises(SystemExit) as ei:
+        server.main()
+    assert ei.value.code == 1 and not sp_run and not mcp_run
+
+
+def test_startup_gate_alive_backend_enters_run(monkeypatch):
+    sp_run, mcp_run = [], []
+    monkeypatch.setattr(server, "RESTART_GRACE", 0.0)
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: sp_run.append(a))
+    monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: True)
+    server.main()  # a5：探针活→进 mcp.run，零 systemctl
+    assert mcp_run == [1] and not sp_run
+
+    probes = iter([False, True])  # a6：探针死→systemctl 拉起→复探活→进 run（重试环在 backend_alive 内，见上测）
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: next(probes))
+    monkeypatch.setattr(server, "APPLY_START_UNIT", "apply-backend.service")
+    monkeypatch.setattr(server.subprocess, "run", lambda argv, **kw: sp_run.append(argv) or SimpleNamespace(returncode=0))
+    server.main()
+    assert mcp_run == [1, 1]
+    assert sp_run == [["systemctl", "--user", "start", "apply-backend.service"]]

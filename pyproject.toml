@@ -15,5 +15,8 @@ dependencies = [
 [project.scripts]
 apply-edit-mcp = "server:main"
 
+[dependency-groups]
+dev = ["pytest>=8"]
+
 [tool.setuptools]
 py-modules = ["server"]

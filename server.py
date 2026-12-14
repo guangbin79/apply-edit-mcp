@@ -19,13 +19,15 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
-from openai import OpenAI
+from openai import APIConnectionError, OpenAI
 import httpx
 
 BASE_URL = os.environ.get("APPLY_BASE_URL", "http://127.0.0.1:9931/v1")
 MODEL = os.environ.get("APPLY_MODEL", "local")
 MAX_TOKENS = int(os.environ.get("APPLY_MAX_TOKENS", "8192"))
 CHECK_TIMEOUT = int(os.environ.get("APPLY_CHECK_TIMEOUT", "120"))
+RESTART_GRACE = float(os.environ.get("APPLY_RESTART_GRACE", "2"))
+APPLY_START_UNIT = os.environ.get("APPLY_START_UNIT", "")
 DIFF_CLIP = 4000
 
 # Osmosis-Apply-1.7B 官方训练系统提示，勿改（分布外改写会降低转录保真率）
@@ -100,6 +102,38 @@ def pick_content(msg) -> str:
     """优先正文；llama-server 的 Qwen3 模板会把全部输出划进 reasoning_content（content 为空），
     vLLM 等 reasoning 分离实现同理——双通道兜底。"""
     return msg.content or getattr(msg, "reasoning_content", None) or ""
+
+
+def backend_alive(timeout: float = 3.0, attempts: int = 1) -> bool:
+    # GET {BASE_URL}/models：2xx 即活；非 2xx 与 httpx/OSError 一律死；attempts>1 时间隔 RESTART_GRACE 重试
+    for i in range(attempts):
+        try:
+            with httpx.Client(trust_env=False, timeout=timeout) as http:
+                if http.get(f"{BASE_URL}/models").is_success:
+                    return True
+        except (httpx.HTTPError, OSError): pass
+        if i < attempts - 1: time.sleep(RESTART_GRACE)
+    return False
+
+
+def _try_restart_backend() -> bool:
+    # systemctl --user 按需拉起；未配单元/非零/超时/二进制缺失(OSError)→False（调用方短路走失败路径）
+    if not APPLY_START_UNIT:
+        return False
+    try:
+        return subprocess.run(["systemctl", "--user", "start", APPLY_START_UNIT], timeout=15, capture_output=True).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _arm_fatal_exit() -> None:
+    # 1s 后冲刷 stdio 再 os._exit(2)，冲刷失败不拦自杀；已知边界：并发另一调用的 check_cmd 会被孤儿化且回滚放弃（复合小概率窗口，实际出现再升级）
+    def _die():
+        try:
+            sys.stdout.flush(), sys.stderr.flush()
+        finally:
+            os._exit(2)
+    threading.Timer(1.0, _die).start()
 
 
 def request_merge(original: str, edit_snippet: str) -> str:
@@ -201,6 +235,17 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
     with _lock_for(str(p)):  # 同文件串行，防并发丢失更新/回滚互抹
         try:
             response = request_merge(original, edit_snippet)
+        except APIConnectionError as e:
+            # 连接错误＝后端可能已死：复核探活（按需 systemctl 拉起）；仍死→武装自杀让前台见断连
+            alive = backend_alive()
+            if not alive and APPLY_START_UNIT:
+                alive = _try_restart_backend() and backend_alive(attempts=6)
+            if alive:
+                return f"APPLY FAILED: 推理服务错误 APIConnectionError: {e}"
+            _arm_fatal_exit()
+            return (
+                "APPLY FAILED: 推理服务不可达，本进程即将退出以让前台呈现连接断开；本轮请改走原生 edit/整文件重写"
+            )
         except Exception as e:  # 推理服务不可用等，干净失败
             return f"APPLY FAILED: 推理服务错误 {type(e).__name__}: {e}"
 
@@ -249,6 +294,10 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
 
 
 def main() -> None:
+    alive = backend_alive(attempts=6) or (APPLY_START_UNIT and _try_restart_backend() and backend_alive(attempts=6))
+    if not alive:
+        sys.stderr.write(f"[apply-edit-mcp] 后端不可达 {BASE_URL}，MCP 拒绝启动（可 systemctl --user start {APPLY_START_UNIT or '<unit>'} 按需拉起；熔断 failed 态先 reset-failed）\n")
+        sys.exit(1)
     mcp.run()
 
 
