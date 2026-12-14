@@ -1,6 +1,6 @@
 ---
 name: apply-edit
-description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 apply_edit MCP 工具（Osmosis 转录）。小编辑仍用原生 edit 工具。
+description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 apply_edit MCP 工具（Osmosis 转录）。小编辑仍用原生 edit 工具。多文件同构批量修改走 code-mode 批量调用。
 ---
 
 # apply-edit：编辑路由与格式契约
@@ -15,7 +15,16 @@ description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 a
 | 大文件、多处修改、exact-match 反复失败 | **`apply_edit`**（本工具） |
 | snippet 双折叠夹变更（缺上下文锚行） | `apply_edit` 入口强制拒收：变更处两侧各带 1–3 行上下文行再发（首尾折叠可省） |
 | 非局部重构、过半内容要变 | 直接整文件重写，不用 apply |
+| 多文件同构批量（依赖升级适配、批量格式化） | code-mode 批量编排（见下节） |
 | 连续 2 次 APPLY FAILED | 本文件本轮停用 apply，回退原生 edit 或重写 |
+
+## code-mode 批量编排（多文件同构修改）
+
+- 并发：`Promise.allSettled` 并发调用；同文件多处须顺序 await（服务端同文件串行化，跨文件真并行）
+- 压缩：结果在脚本里过滤压缩后再返回——每文件只回传状态前缀＋revert_token，diff 不整段回流（省上下文）
+- 转义：snippet 含反引号或 `${}` 时勿用模板字符串直插，用 JSON 字符串承载防转义炸参
+- 验收：`check_cmd` 是 per-call 语义——批量时多数调用可空着，批后在编排层统一跑一次验收命令
+- 回滚：失败即撤——解析该次返回的 revert_token（同 path 重调、单次有效）回滚对应文件
 
 ## 反模式（别把任务路由到 apply_edit）
 
