@@ -69,7 +69,7 @@ C_BUILD=1 ./serve.sh   # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显�
 ./serve.sh status          # running pid=N / stopped ＋ 最近一条 [crash] 记录
 ```
 
-状态目录 `$SERVE_STATE_DIR`（缺省 `~/.local/state/apply-edit-serve/`）：`backend.log`（后端输出）、`backend.pid`、`serve.pid`、`crash.log`（崩溃原因）。`run`/`start` 支持 `-- <shell命令>` 覆盖为自定命令（测试缝/自定义后端）。
+状态目录 `$SERVE_STATE_DIR`（缺省 `~/.local/state/apply-edit-serve/`）：`backend.log`（后端输出）、`backend.pid`、`serve.pid`、`serve.log`（supervisor 后台日志）、`crash.log`（崩溃原因）。`run`/`start` 支持 `-- <shell命令>` 覆盖为自定命令（测试缝/自定义后端）。
 
 ## 使用协议
 

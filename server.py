@@ -117,6 +117,7 @@ def backend_alive(timeout: float = 3.0, attempts: int = 1) -> bool:
 
 
 _start_attempted = False  # 卫哨：每进程生命周期至多拉起一次，防探活循环变相自动重启
+_start_lock = threading.Lock()  # 串行化在途拉起：并发败者阻塞等待后按失败续探，不在拉起在途时误判自杀
 
 
 def _try_start_backend() -> bool:
@@ -124,12 +125,15 @@ def _try_start_backend() -> bool:
     global _start_attempted
     if not APPLY_START_CMD or _start_attempted:
         return False
-    _start_attempted = True
-    try:
-        subprocess.run(APPLY_START_CMD, shell=True, timeout=30, capture_output=True, check=True)
-        return True
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
-        return False
+    with _start_lock:
+        if _start_attempted:  # 阻塞期间已被首次尝试消费
+            return False
+        _start_attempted = True
+        try:
+            subprocess.run(APPLY_START_CMD, shell=True, timeout=30, capture_output=True, check=True)
+            return True
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+            return False
 
 
 def _arm_fatal_exit() -> None:
@@ -245,7 +249,8 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
             # 连接错误＝后端可能已死：复核探活（按需拉起一次）；仍死→武装自杀让前台见断连
             alive = backend_alive()
             if not alive and APPLY_START_CMD:
-                alive = _try_start_backend() and backend_alive(attempts=6)
+                _try_start_backend()
+                alive = backend_alive(attempts=6)  # 尝试后必复探：拉起在途/卫哨一次性都不短路探活，防并发败者误自杀
             if alive:
                 return f"APPLY FAILED: 推理服务错误 APIConnectionError: {e}"
             _arm_fatal_exit()

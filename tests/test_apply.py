@@ -252,7 +252,7 @@ def _conn_env(tmp_path, monkeypatch, alive):
     p = tmp_path / "a.py"
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "request_merge", boom)
-    monkeypatch.setattr(server, "backend_alive", lambda timeout=3.0: alive)
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: alive)
     monkeypatch.setattr(server, "APPLY_START_CMD", "")  # 隔离：不触发按需拉起
     fatal = []
     monkeypatch.setattr(server, "_arm_fatal_exit", lambda: fatal.append(1))

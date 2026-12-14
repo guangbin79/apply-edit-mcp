@@ -27,8 +27,7 @@ gpu_ensure_deps() {  # web 层依赖齐全即跳过（幂等、离线友好）
         || uv pip install --python .gpu-venv/bin/python $WEB_DEPS
 }
 
-# run 子命令族（bash+coreutils 便携；定义先于短路使用）
-
+# run 子命令族（bash+coreutils 便携）
 dispatch() {  # 解析收口：--print-cmd 打印／run 看护／其余 exec，必有出口
     if [ "$PRINT" -eq 1 ]; then printf '%q ' "${CMD[@]}"; printf '\n'; exit 0; fi
     if [ "$SUB" = "run" ]; then supervise "${CMD[@]}"; exit 0; fi
@@ -51,15 +50,20 @@ supervise() {  # 前台看护 $@=后端命令字：输出入 backend.log；非�
     return "$rc"
 }
 
-cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理；start.lock mkdir 互斥防并发双开
+cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理；start.lock 互斥＋残锁自愈（持有者已死即夺）
     mkdir -p "$STATE_DIR"
-    if ! mkdir "$STATE_DIR/start.lock" 2>/dev/null; then echo "serve.sh: start.lock 被占（并发 start？），放弃" >&2; exit 1; fi
-    local spid="" n=0
+    local spid="" n=0 lpid=""
+    while ! mkdir "$STATE_DIR/start.lock" 2>/dev/null; do
+        lpid=$(pid_of "$STATE_DIR/start.lock/holder") || lpid=""
+        if alive "$lpid"; then echo "serve.sh: start.lock 被占（并发 start？），放弃" >&2; exit 1; fi
+        rm -rf "$STATE_DIR/start.lock"
+    done
+    printf '%s\n' "$$" >"$STATE_DIR/start.lock/holder"
     if [ -f "$STATE_DIR/serve.pid" ]; then
-        spid=$(cat "$STATE_DIR/serve.pid")
-        if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+        spid=$(pid_of "$STATE_DIR/serve.pid") || spid=""
+        if alive "$spid"; then
             echo "serve.sh: supervisor 已存活 pid=$spid，幂等返回"
-            rmdir "$STATE_DIR/start.lock"
+            rm -rf "$STATE_DIR/start.lock"
             return 0
         fi
         rm -f "$STATE_DIR/serve.pid"   # 陈旧 pidfile（进程已死）
@@ -71,15 +75,16 @@ cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理�
     printf '%s\n' "$spid" >"$STATE_DIR/serve.pid"
     n=0; while [ ! -f "$STATE_DIR/backend.pid" ] && [ "$n" -lt 30 ]; do sleep 0.1; n=$((n + 1)); done   # 等 run 落 backend.pid（防验收竞态，至多 3s）
     echo "serve.sh: 已后台拉起 supervisor pid=$spid（日志 $STATE_DIR/serve.log）"
-    rmdir "$STATE_DIR/start.lock"
+    rm -rf "$STATE_DIR/start.lock"   # 含 holder 文件，rmdir 不适用
 }
 
-alive() { local p; for p in "$@"; do if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then return 0; fi; done; return 1; }
+pid_of() { local v; v=$(cat "$1" 2>/dev/null || true); case "$v" in ''|*[!0-9]*) return 1;; esac; printf '%s\n' "$v"; }   # pidfile 只认纯数字，防垃圾/-1 进 kill
+alive() { local p st; for p in "$@"; do st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " \t"); if [ -n "$p" ] && [ -n "$st" ] && [ "${st#Z}" = "$st" ]; then return 0; fi; done; return 1; }   # Z(zombie) 视为死亡
 
 cmd_stop() {  # TERM supervisor→TERM backend→至多 5s→KILL 兜底→均确认死后才清 pidfile
-    local spid="" bpid="" p n=0
-    [ -f "$STATE_DIR/serve.pid" ] && spid=$(cat "$STATE_DIR/serve.pid")
-    [ -f "$STATE_DIR/backend.pid" ] && bpid=$(cat "$STATE_DIR/backend.pid")
+    local spid="" bpid="" p n=0 lpid=""
+    [ -f "$STATE_DIR/serve.pid" ] && spid=$(pid_of "$STATE_DIR/serve.pid") || spid=""
+    [ -f "$STATE_DIR/backend.pid" ] && bpid=$(pid_of "$STATE_DIR/backend.pid") || bpid=""
     for p in "$spid" "$bpid"; do if alive "$p"; then kill -TERM "$p" 2>/dev/null || true; fi; done
     while alive "$spid" "$bpid" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done   # TERM 后至多 5s
     for p in "$spid" "$bpid"; do if alive "$p"; then kill -KILL "$p" 2>/dev/null || true; fi; done   # KILL 兜底
@@ -88,13 +93,14 @@ cmd_stop() {  # TERM supervisor→TERM backend→至多 5s→KILL 兜底→均�
         if alive "$p"; then echo "serve.sh: pid $p 仍未死亡，保留 pidfile 供排查" >&2; exit 1; fi
     done
     rm -f "$STATE_DIR/serve.pid" "$STATE_DIR/backend.pid"
-    rmdir "$STATE_DIR/start.lock" 2>/dev/null || true
+    lpid=$(pid_of "$STATE_DIR/start.lock/holder") || lpid=""
+    alive "$lpid" || rm -rf "$STATE_DIR/start.lock"   # 在途锁保留，残锁清
     echo "serve.sh: 已停止"
 }
 
 cmd_status() {
     local spid=""
-    [ -f "$STATE_DIR/serve.pid" ] && spid=$(cat "$STATE_DIR/serve.pid")
+    [ -f "$STATE_DIR/serve.pid" ] && spid=$(pid_of "$STATE_DIR/serve.pid") || spid=""
     if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then echo "running pid=$spid"; else echo "stopped"; fi
     [ -f "$STATE_DIR/crash.log" ] && grep '^\[crash\]' "$STATE_DIR/crash.log" | tail -1 || true   # 最近一条崩溃
 }
