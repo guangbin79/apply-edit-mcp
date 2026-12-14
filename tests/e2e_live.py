@@ -71,3 +71,29 @@ print(f"ELAPSED: {time.time()-t0:.1f}s")
 print(out)
 assert out.startswith("[apply-edit-mcp] APPLIED"), "端到端验证失败"
 print("E2E PASS")
+
+# ---- live 冒烟（ag-f62a00）：复现场景 + 正常场景，直击静默假成功修复 ----
+
+# 场景①双折叠退化复现：纯变更行夹双折叠（无上下文行）已证模型复读原文，
+# 期望锚定校验干净失败且文件字节不变（复读曾被误报 APPLIED）
+repro = work / "repro.py"
+REPRO_BYTES = b"line1\nline2\nline3\n"
+repro.write_bytes(REPRO_BYTES)
+out = server.apply_edit(str(repro), "// ... existing code ...\nCHANGED = 1\n// ... existing code ...")
+print(out)
+assert out.startswith("[apply-edit-mcp] APPLY FAILED"), f"复读场景应干净失败，实际: {out}"
+assert repro.read_bytes() == REPRO_BYTES, "复读场景文件字节必须不变"
+print("REPRO SCENARIO PASS")
+
+# 场景②正常合并：变更行带上下文行 → APPLIED 且尾部无新增空行（chat 路线曾多残行）
+normal = work / "normal.py"
+NORMAL_BYTES = b"a = 1\nb = 2\nc = 3\n"
+normal.write_bytes(NORMAL_BYTES)
+out = server.apply_edit(
+    str(normal),
+    "// ... existing code ...\na = 1\nb = 2\nvalue = a + b\nc = 3\n// ... existing code ...",
+)
+print(out)
+assert out.startswith("[apply-edit-mcp] APPLIED"), f"正常场景应 APPLIED，实际: {out}"
+assert normal.read_bytes() == b"a = 1\nb = 2\nvalue = a + b\nc = 3\n", f"尾部有新增空行或内容偏移: {normal.read_bytes()!r}"
+print("NORMAL SCENARIO PASS")

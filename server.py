@@ -18,9 +18,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from mcp.server.fastmcp import FastMCP
-from openai import APIConnectionError, OpenAI
 import httpx
+from mcp.server.fastmcp import FastMCP
+from openai import APIConnectionError, NotFoundError, OpenAI
 
 BASE_URL = os.environ.get("APPLY_BASE_URL", "http://127.0.0.1:9931/v1")
 MODEL = os.environ.get("APPLY_MODEL", "local")
@@ -58,6 +58,8 @@ The merged code must be exact with no room for any errors. Make sure all whitesp
 
 Output the code wrapped in <code> tags.
 """
+
+FOLD_MARK = "// ... existing code ..."
 
 # 贪婪到最后一个 </code>：文件内容自带内联 <code> 标签（HTML/MD/JSX）时不被截断
 CODE_RE = re.compile(r"<code>\n?(.*)</code>", re.DOTALL)
@@ -146,25 +148,63 @@ def _arm_fatal_exit() -> None:
     threading.Timer(1.0, _die).start()
 
 
+def _prompt_block(tag: str, body: str) -> str:
+    # body 自带尾换行时不再补 \n：补出的空行会被转录模型当原文一部分复读（文件尾残行根因，实测 4/4 复现）
+    pad = "" if body.endswith("\n") else "\n"
+    return f"<{tag}>\n{body}{pad}</{tag}>"
+
+
 def request_merge(original: str, edit_snippet: str) -> str:
-    """调用本地推理服务，返回原始响应文本。"""
+    """调用本地推理服务，返回原始响应文本。
+
+    首选 /v1/completions：手拼 Qwen3 chatml 并以空思考预填，抑制 llama_cpp.server
+    + gguf 内嵌模板下的 think 态（think 态复读原文造成静默假成功）。
+    端点无 completions（404）→ 回退 chat 路线（pick_content 兜底 reasoning 分离实现）。
+    """
     # trust_env=False：本地端点不读代理环境变量（socks:// 等 scheme 会让 httpx 初始化即炸，
     # 且本地推理流量本就不该走代理）
     http = httpx.Client(trust_env=False, timeout=300)
     client = OpenAI(base_url=BASE_URL, api_key="local", http_client=http)
-    resp = client.chat.completions.create(
-        model=MODEL,
-        temperature=0,
-        max_tokens=MAX_TOKENS,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"<code>\n{original}\n</code>\n\n<edit>\n{edit_snippet}\n</edit>",
-            },
-        ],
+    user = f"{_prompt_block('code', original)}\n\n{_prompt_block('edit', edit_snippet)}"
+    prompt = (
+        f"<|im_start|>system\n{SYSTEM_PROMPT.strip()}<|im_end|>\n"
+        f"<|im_start|>user\n{user}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     )
-    return pick_content(resp.choices[0].message)
+    try:
+        resp = client.completions.create(
+            model=MODEL,
+            prompt=prompt,
+            temperature=0,
+            max_tokens=MAX_TOKENS,
+        )
+        return resp.choices[0].text
+    except NotFoundError:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            temperature=0,
+            max_tokens=MAX_TOKENS,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ],
+        )
+        return pick_content(resp.choices[0].message)
+
+
+def anchor_missing(merged: str, edit_snippet: str) -> list[str]:
+    """锚定校验：snippet 含折叠标记时，merged 必须按序包含其全部非空非折叠行。
+
+    子序列判定；空行不入锚集；折叠标记按 strip 比对，内容行按原文精确比对。
+    返回缺失/乱序行（空列表＝通过或非协议 snippet 不校验）。纯删除时锚集为空，不拦。
+    """
+    if FOLD_MARK not in edit_snippet:  # 非协议 snippet，保持旧行为不校验
+        return []
+    anchors = [ln for ln in edit_snippet.splitlines() if ln.strip() and ln.strip() != FOLD_MARK]
+    if not anchors:
+        return []
+    stream = iter(merged.splitlines())
+    return [want for want in anchors if not any(have == want for have in stream)]
 
 
 def make_diff(path: str, old: str, new: str) -> str:
@@ -263,7 +303,12 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
         merged = extract_code(response)
         if merged is None:
             return "APPLY FAILED: 模型输出未含 <code> 包装（可能超长被截断），原文件未改动"
-        # shortcut: 预检仅覆盖包装格式；锚定存在性深度校验待影子模式数据后升级
+        missing = anchor_missing(merged, edit_snippet)
+        if missing:  # 复读原文/漏改在写盘前拦下，杜绝静默假成功
+            return (
+                "APPLY FAILED: 合并结果缺失 snippet 锚定行（按序子序列校验未过），原文件未改动。缺失行: "
+                + repr(missing)
+            )
         if merged == original:
             return "NOOP: 合并结果与原文件逐字一致"
 

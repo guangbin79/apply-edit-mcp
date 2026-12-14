@@ -1,3 +1,4 @@
+import json
 import stat
 from types import SimpleNamespace
 
@@ -175,6 +176,42 @@ def test_pick_content_fallback():
     assert server.pick_content(SimpleNamespace(content="", reasoning_content=None)) == ""
 
 
+# ---- 锚定校验（ag-f62a00：复读原文曾致静默假成功）----
+
+FOLDED = "// ... existing code ...\n    return 42\n// ... existing code ..."
+
+
+def test_anchor_echo_original_fails(tmp_path, monkeypatch):
+    # 模型 think 态复读原文（merged==original）时锚定行缺失，须写盘前干净失败
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(ORIGINAL))
+    out = server.apply_edit(str(p), FOLDED)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "锚定行" in out
+    assert repr("    return 42") in out  # 报文用 repr 列出缺失行
+    assert p.read_text() == ORIGINAL
+
+
+def test_anchor_out_of_order_fails(tmp_path, monkeypatch):
+    # 锚定行全部存在但乱序 → 子序列判定拦截
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    snippet = "// ... existing code ...\nfirst = 1\nsecond = 2\n// ... existing code ..."
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("second = 2\nfirst = 1\n"))
+    out = server.apply_edit(str(p), snippet)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and repr("second = 2") in out
+    assert p.read_text() == ORIGINAL
+
+
+def test_anchor_correct_merge_applies(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text("first = 0\n")
+    snippet = "// ... existing code ...\nfirst = 1\n// ... existing code ..."
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("first = 1\n"))
+    assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == "first = 1\n"
+
+
 def test_diff_truncation_is_marked(tmp_path, monkeypatch):
     p = tmp_path / "a.py"
     p.write_text(ORIGINAL)
@@ -191,6 +228,25 @@ def test_file_mode_preserved(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("#!/bin/sh\necho new\n"))
     assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
     assert stat.S_IMODE(p.stat().st_mode) == 0o755  # 可执行位不丢
+
+
+def test_no_fold_snippet_not_validated(tmp_path, monkeypatch):
+    # 非协议 snippet（无折叠标记）保持旧行为，不做锚定校验
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("totally\nunrelated\n"))
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == "totally\nunrelated\n"
+
+
+def test_pure_deletion_empty_anchor_not_blocked(tmp_path, monkeypatch):
+    # 纯删除：snippet 表达删除后的最终状态，双折叠无内容行 → 锚集为空不误拦
+    p = tmp_path / "a.py"
+    p.write_text("a\nb\nc\n")
+    snippet = "// ... existing code ...\n// ... existing code ..."
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\n"))
+    assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == "a\n"
 
 
 def _audit_line(capsys) -> str:
@@ -242,8 +298,52 @@ def test_trace_path_is_repr_escaped(tmp_path, capsys):
 
 
 def _mock_client(handler, _real=httpx.Client):
-    # _real 经默认参数在 def 时快照真身，防循环内二次包装已补丁的 Client
-    return lambda **kw: _real(transport=httpx.MockTransport(handler), **kw)
+    # _real 经默认参数在 def 时快照真身，防循环内二次包装已补丁的 Client；
+    # 须为真子类而非 lambda：openai 客户端对 http_client 做 isinstance(value, httpx.Client) 检查
+    class Client(_real):
+        def __init__(self, **kw):
+            kw.setdefault("transport", httpx.MockTransport(handler))
+            super().__init__(**kw)
+
+    return Client
+
+
+def test_request_merge_completions_no_think_prefill(monkeypatch):
+    # completions 路线：prompt 须为 chatml + 空思考预填（no-think），尾缀与参数正确
+    seen = {}
+
+    def handler(request):
+        seen["path"], seen["body"] = request.url.path, json.loads(request.read())
+        return httpx.Response(200, json={"choices": [{"text": "<code>\nmerged</code>"}]})
+
+    monkeypatch.setattr(server.httpx, "Client", _mock_client(handler))
+    assert server.request_merge("orig-body", "edit-body") == "<code>\nmerged</code>"
+    assert seen["path"].endswith("/completions")
+    prompt = seen["body"]["prompt"]
+    assert prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert server.SYSTEM_PROMPT.strip() in prompt and "orig-body" in prompt and "edit-body" in prompt
+    assert seen["body"]["temperature"] == 0
+
+
+def test_request_merge_falls_back_to_chat_on_404(monkeypatch):
+    # 端点无 /v1/completions（404）→ 回退 chat 路线，pick_content 兜底
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "<code>via-chat</code>"}}]})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    monkeypatch.setattr(server.httpx, "Client", _mock_client(handler))
+    assert server.request_merge("o", "e") == "<code>via-chat</code>"
+    assert paths[0].endswith("/completions") and paths[-1].endswith("/chat/completions")
+
+
+def test_prompt_block_no_artifact_blank_line():
+    # 尾换行已在原文中时不再补 \n——补出的空行会被模型复读成文件尾残行（实测根因）
+    assert server._prompt_block("code", "a\nb\n") == "<code>\na\nb\n</code>"
+    assert server._prompt_block("code", "x") == "<code>\nx\n</code>"  # 无尾换行才补
 
 
 def _conn_env(tmp_path, monkeypatch, alive):
