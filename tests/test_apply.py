@@ -613,6 +613,16 @@ def test_audit_jsonl_write_failure_swallowed(tmp_path, monkeypatch):
     assert p.read_text() == MERGED
 
 
+def test_audit_jsonl_surrogate_write_swallowed(tmp_path, monkeypatch):
+    # 审计文件名含孤立代理→写盘抛 UnicodeEncodeError（ValueError 子类，非 OSError），双写吞异常主流程照常
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    monkeypatch.setattr(server, "AUDIT_JSONL", tmp_path / "bad\ud800.jsonl")
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == MERGED
+
+
 def test_stats_fixture_rates(tmp_path, capsys):
     # fixture：拦截 2（a 绝对 / b 相对）→ 改派 2 → 遵循率 1.0；audit 3 调用 2 APPLIED → 成功率 2/3
     router = tmp_path / "router.jsonl"
@@ -639,3 +649,19 @@ def test_stats_fixture_rates(tmp_path, capsys):
     stats_mod.main([str(router), str(audit)])  # CLI 输出含「遵循率」（B3）
     out = capsys.readouterr().out
     assert "遵循率" in out and "成功率" in out
+
+
+def test_stats_skips_bad_shape_rows(tmp_path):
+    # 合法 JSON 但非对象/字段类型错（null/数组/标量/file 非 str）→ 跳过不崩（终闸 B-F2/C-F1）
+    router = tmp_path / "router.jsonl"
+    router.write_text(
+        "null\n[1, 2]\n42\n"
+        + json.dumps({"kind": "block-large", "file": 123}) + "\n"
+        + json.dumps({"kind": "block-streak", "file": "/repo/x.py"}) + "\n"
+    )
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text(json.dumps({"path": 123, "outcome": "APPLIED"}) + "\n")
+    s = stats_mod.stats(stats_mod.load_jsonl(router), stats_mod.load_jsonl(audit))
+    assert s["拦截数"] == 2 and s["block-large"] == 1 and s["block-streak"] == 1  # file 非 str 计入拦截但 key 归零不可关联
+    assert s["改派数"] == 0 and s["遵循率"] == 0.0  # path/file 非 str → 空键不匹配
+    assert s["audit总调用"] == 1 and s["APPLIED"] == 1 and s["成功率"] == 1.0

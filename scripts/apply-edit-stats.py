@@ -21,19 +21,24 @@ BLOCK_KINDS = ("block-large", "block-streak")
 
 
 def load_jsonl(p: Path) -> list[dict]:
-    if not p.is_file():
-        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []  # 存在但不可读（权限/竞态删除）→ 视为空输入
     rows = []
-    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    for ln in text.splitlines():
         try:
-            rows.append(json.loads(ln))
+            row = json.loads(ln)
         except json.JSONDecodeError:
             pass  # 坏行不入统计
+        else:
+            if isinstance(row, dict):  # 合法 JSON 但非对象（null/数组/标量）同样不入
+                rows.append(row)
     return rows
 
 
 def key(path: str) -> str:
-    return Path(path).name if path else ""
+    return Path(path).name if isinstance(path, str) and path else ""
 
 
 def stats(router: list[dict], audit: list[dict]) -> dict:

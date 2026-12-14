@@ -277,8 +277,8 @@ def _audit(path: str, check_cmd: str, outcome: str, dur: float) -> None:
                  "outcome": outcome, "corr": Path(path).name},
                 ensure_ascii=False,
             ) + "\n")
-    except OSError:
-        pass  # 影子日志失败不影响编辑主流程
+    except (OSError, ValueError):
+        pass  # 影子日志失败不影响编辑主流程（UnicodeEncodeError 属 ValueError，不在 OSError 内）
 
 
 @mcp.tool()
