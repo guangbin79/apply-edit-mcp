@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import re
 import stat
@@ -29,6 +30,8 @@ CHECK_TIMEOUT = int(os.environ.get("APPLY_CHECK_TIMEOUT", "120"))
 RESTART_GRACE = float(os.environ.get("APPLY_RESTART_GRACE", "2"))
 APPLY_START_CMD = os.environ.get("APPLY_START_CMD", "")
 DIFF_CLIP = 4000
+# 双写审计 jsonl：每次调用追加一行（影子数据源，供遵循率统计；写失败吞异常不影响主流程）
+AUDIT_JSONL = Path.home() / ".local" / "state" / "apply-edit" / "audit.jsonl"
 
 # Osmosis-Apply-1.7B 官方训练系统提示，勿改（分布外改写会降低转录保真率）
 SYSTEM_PROMPT = """
@@ -258,12 +261,24 @@ def clip_tail(s: str, limit: int = 2000) -> str:
 
 
 def _audit(path: str, check_cmd: str, outcome: str, dur: float) -> None:
-    """stderr 单行审计（trace）；整行含换行一次 write，多线程下不串行交叠。"""
+    """stderr 单行审计（trace）；整行含换行一次 write，多线程下不串行交叠。
+    双写：同字段追加一行 JSON 到 AUDIT_JSONL（影子数据源，best-effort 不影响主流程）。"""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     sys.stderr.write(
-        f"[apply-edit-mcp] ts={time.strftime('%Y-%m-%dT%H:%M:%S%z')} dur={dur:.3f}s"
+        f"[apply-edit-mcp] ts={ts} dur={dur:.3f}s"
         f" path={path!r} check_cmd={check_cmd!r} outcome={outcome}\n"
     )
     sys.stderr.flush()
+    try:
+        AUDIT_JSONL.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_JSONL.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(
+                {"ts": ts, "dur": round(dur, 3), "path": path, "check_cmd": check_cmd,
+                 "outcome": outcome, "corr": Path(path).name},
+                ensure_ascii=False,
+            ) + "\n")
+    except OSError:
+        pass  # 影子日志失败不影响编辑主流程
 
 
 @mcp.tool()

@@ -1,5 +1,7 @@
+import importlib.util
 import json
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -7,6 +9,12 @@ import openai
 import pytest
 
 import server
+
+_STATS_SPEC = importlib.util.spec_from_file_location(
+    "apply_edit_stats", Path(__file__).resolve().parents[1] / "scripts" / "apply-edit-stats.py"
+)
+stats_mod = importlib.util.module_from_spec(_STATS_SPEC)
+_STATS_SPEC.loader.exec_module(stats_mod)
 
 ORIGINAL = "def f():\n    # TODO\n    return -1\n\nprint(f())\n"
 MERGED = "def f():\n    return 42\n\nprint(f())\n"
@@ -566,3 +574,68 @@ def test_entry_no_fold_snippet_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("totally\nunrelated\n"))
     assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
     assert p.read_text() == "totally\nunrelated\n"
+
+
+# ---- 审计 jsonl 双写 + 遵循率统计（ag-62eb6c）----
+
+@pytest.fixture(autouse=True)
+def _isolated_audit_log(tmp_path, monkeypatch):
+    # 双写审计隔离到测试临时目录，不污染真实 ~/.local/state/apply-edit/audit.jsonl
+    monkeypatch.setattr(server, "AUDIT_JSONL", tmp_path / "audit.jsonl")
+
+
+def test_audit_jsonl_one_line_per_call(tmp_path, monkeypatch):
+    # 双写：每次调用恰追加一行合法 JSON（六字段齐全），成功/失败路都留痕
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    server.apply_edit(str(p), "snippet", check_cmd="true")
+    server.apply_edit(str(tmp_path / "nope.py"), "x")  # 失败路同样留痕
+    lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    rows = [json.loads(ln) for ln in lines]
+    assert [r["outcome"] for r in rows] == ["APPLIED", "APPLY FAILED"]
+    assert rows[0]["path"] == str(p) and rows[0]["corr"] == "a.py" and rows[0]["check_cmd"] == "true"
+    assert rows[1]["path"] == str(tmp_path / "nope.py") and rows[1]["corr"] == "nope.py"
+    for r in rows:
+        assert all(f in r for f in ("ts", "dur", "path", "check_cmd", "outcome", "corr"))
+
+
+def test_audit_jsonl_write_failure_swallowed(tmp_path, monkeypatch):
+    # 双写失败（父路径是文件→mkdir 必败）吞异常，编辑主流程照常
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir")
+    monkeypatch.setattr(server, "AUDIT_JSONL", blocker / "audit.jsonl")
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == MERGED
+
+
+def test_stats_fixture_rates(tmp_path, capsys):
+    # fixture：拦截 2（a 绝对 / b 相对）→ 改派 2 → 遵循率 1.0；audit 3 调用 2 APPLIED → 成功率 2/3
+    router = tmp_path / "router.jsonl"
+    audit = tmp_path / "audit.jsonl"
+    router.write_text(
+        json.dumps({"t": "T1", "kind": "registered"}) + "\n"
+        + json.dumps({"t": "T2", "kind": "block-large", "file": "/repo/src/a.py", "lines": 60}) + "\n"
+        + json.dumps({"t": "T3", "kind": "block-streak", "file": "b.py"}) + "\n"
+        + json.dumps({"t": "T4", "kind": "edit-miss", "file": "/repo/src/c.py", "streak": 3}) + "\n"
+        + "not-json\n"  # 坏行容错
+    )
+    audit.write_text(
+        json.dumps({"ts": "T5", "path": "/repo/src/a.py", "outcome": "APPLY FAILED"}) + "\n"
+        + json.dumps({"ts": "T6", "path": "/repo/other/b.py", "outcome": "APPLIED"}) + "\n"
+        + json.dumps({"ts": "T7", "path": "/repo/src/c.py", "outcome": "APPLIED"}) + "\n"
+    )
+    s = stats_mod.stats(stats_mod.load_jsonl(router), stats_mod.load_jsonl(audit))
+    assert s["拦截数"] == 2 and s["block-large"] == 1 and s["block-streak"] == 1
+    assert s["改派数"] == 2 and s["遵循率"] == 1.0
+    assert s["audit总调用"] == 3 and s["APPLIED"] == 2
+    assert s["成功率"] == pytest.approx(2 / 3)
+    z = stats_mod.stats([], [])  # 零除边界：空输入全 0
+    assert z["拦截数"] == 0 and z["改派数"] == 0 and z["遵循率"] == 0.0 and z["成功率"] == 0.0
+    stats_mod.main([str(router), str(audit)])  # CLI 输出含「遵循率」（B3）
+    out = capsys.readouterr().out
+    assert "遵循率" in out and "成功率" in out
