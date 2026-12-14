@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-uv tool install --force .
+UV_NO_CACHE=1 uv tool install --force .
 mkdir -p "$HOME/.config/opencode/skills"
 target="$HOME/.config/opencode/skills/apply-edit"
 if [ -e "$target" ] && [ ! -L "$target" ]; then

@@ -24,6 +24,8 @@ git clone <本仓> && cd apply-edit-mcp
 ./install.sh        # uv 安装命令 + skill 软链到 ~/.config/opencode/skills/
 ```
 
+拷贝式安装 merge 后重跑 install.sh 时，命令前置 `UV_NO_CACHE=1` 绕过 uv wheel 缓存，确保装到最新代码而非陈旧缓存版本。
+
 再把 `examples/mcp.json` 的 `mcp` 段**合并**进 `opencode.json`（勿覆盖既有配置）。
 
 ### 安装推理服务（默认 GPU_PY：llama_cpp.server 共享模式，零系统安装）
