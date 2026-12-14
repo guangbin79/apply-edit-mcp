@@ -83,6 +83,8 @@ def normalize_folds(edit_snippet: str, original: str = "") -> str:
 
     同形守卫：变体行与原文某行逐字相同时不改写——折叠标记是省略占位，不会逐字出现在原文；
     同形行按引用的内容行对待（保住锚定执法，防文档/fixture 类字面行被静默改写）。
+    已知边界：真折叠与原文字面行逐字巧合时，本守卫保留字面行可使 snippet 不含 FOLD_MARK，
+    退化为非协议片段——两道校验按既有语义跳过（＝本函数引入前基线行为），非新开校验绕过。
     """
     orig = set(original.splitlines())
     return FOLD_LINE_RE.sub(
