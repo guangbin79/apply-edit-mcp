@@ -70,7 +70,18 @@ CODE_RE = re.compile(r"<code>\n?(.*)</code>", re.DOTALL)
 # 武装判定只认 <<< 或 >>>（setext markdown 的孤立 ======= 不触发门，防误拦文档）
 ARM_RE = re.compile(r"^[ \t]*(<{7}|>{7})( |\r?$)", re.MULTILINE)
 RESIDUE_RE = re.compile(r"^[ \t]*(<{7}|={7}|>{7})( |\r?$)", re.MULTILINE)
+# 折叠标记变体行（整行匹配）：`# ...`/`/* ... */`/带缩进前缀；尾随空白容忍，\r 用前瞻不消费（CRLF 保留）
+FOLD_LINE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?://|#|/\*) \.\.\. existing code \.\.\.(?: \*/)?[ \t]*(?=\r?$)",
+    re.MULTILINE,
+)
 mcp = FastMCP("apply-edit")
+
+
+def normalize_folds(edit_snippet: str) -> str:
+    """折叠标记入口归一：变体折叠行 canonicalize 为字面量 FOLD_MARK（保留原缩进），非折叠行逐字保留。"""
+    return FOLD_LINE_RE.sub(lambda m: f"{m['indent']}{FOLD_MARK}", edit_snippet)
+
 
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
@@ -335,6 +346,8 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
                 f"APPLY FAILED: 内容含 chatml 控制符 {tok}，会被服务端截断重组 prompt；"
                 "请改用原生小段编辑"
             )
+
+    edit_snippet = normalize_folds(edit_snippet)  # 折叠标记入口归一：变体 canonicalize 后统一走校验/推理/锚定
 
     missing_ctx = context_missing(original, edit_snippet)  # 入口拦：省一次注定复读的推理
     if missing_ctx:

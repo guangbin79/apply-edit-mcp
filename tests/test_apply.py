@@ -665,3 +665,61 @@ def test_stats_skips_bad_shape_rows(tmp_path):
     assert s["拦截数"] == 2 and s["block-large"] == 1 and s["block-streak"] == 1  # file 非 str 计入拦截但 key 归零不可关联
     assert s["改派数"] == 0 and s["遵循率"] == 0.0  # path/file 非 str → 空键不匹配
     assert s["audit总调用"] == 1 and s["APPLIED"] == 1 and s["成功率"] == 1.0
+
+
+# ---------- 折叠标记入口归一（normalize_folds） ----------
+
+FOLD_ORIGINAL = "def f():\n    a = 1\n    b = 2\n    return -1\n"
+FOLD_MERGED = "def f():\n    a = 1\n    b = 22\n    return -1\n"
+
+
+def test_normalize_folds_variants_canonical():
+    cases = {
+        "# ... existing code ...": server.FOLD_MARK,  # hash 变体
+        "/* ... existing code ... */": server.FOLD_MARK,  # 块注释变体
+        "    # ... existing code ...": "    " + server.FOLD_MARK,  # 缩进保留
+        "\t/* ... existing code ... */": "\t" + server.FOLD_MARK,
+        server.FOLD_MARK: server.FOLD_MARK,  # canonical 恒等
+        "# ... existing code ...\r\n": server.FOLD_MARK + "\r\n",  # CRLF 保留
+    }
+    for src, want in cases.items():
+        assert server.normalize_folds(src) == want
+
+
+def test_normalize_folds_non_fold_verbatim():
+    s = "x  =  1   \n\n\tcode()\n中文注释# ... existing code ...\nkeep# tag\n"
+    assert server.normalize_folds(s) == s  # 非折叠行逐字保留（含空白/非 ASCII）
+
+
+def test_normalize_folds_protocol_snippet_identity():
+    s = f"{server.FOLD_MARK}\ndef f():\n    a = 1\n{server.FOLD_MARK}\n"
+    assert server.normalize_folds(s) == s  # 既有协议 snippet 零改动（零回归基线）
+
+
+@pytest.mark.parametrize(
+    "fold",
+    [
+        "# ... existing code ...",
+        "/* ... existing code ... */",
+        "    # ... existing code ...",
+    ],
+    ids=["hash", "block", "indent"],
+)
+def test_fold_variant_accepted_and_canonical(tmp_path, monkeypatch, fold):
+    p = tmp_path / "a.py"
+    p.write_text(FOLD_ORIGINAL)
+    seen = {}
+
+    def fake_merge(o, e):
+        seen["original"], seen["snippet"] = o, e
+        return resp(FOLD_MERGED)
+
+    monkeypatch.setattr(server, "request_merge", fake_merge)
+    snippet = f"{fold}\ndef f():\n    a = 1\n    b = 22\n    return -1\n{fold}\n"
+    out = server.apply_edit(str(p), snippet)
+    assert out.startswith("[apply-edit-mcp] APPLIED")  # 变体被接受
+    assert p.read_text() == FOLD_MERGED
+    indent = fold[: -len(fold.lstrip())]
+    assert seen["snippet"] == (
+        f"{indent}{server.FOLD_MARK}\ndef f():\n    a = 1\n    b = 22\n    return -1\n{indent}{server.FOLD_MARK}\n"
+    )  # 送推理的 snippet 已 canonical（缩进保留）
