@@ -18,6 +18,8 @@ description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 a
 | 多文件同构批量（依赖升级适配、批量格式化） | code-mode 批量编排（见下节） |
 | 连续 2 次 APPLY FAILED | 本文件本轮停用 apply，回退原生 edit 或重写 |
 
+规模档（2026-12-14 矩阵实测）：`apply_edit` 字节级可靠区＝**1 hunk ≤~600 行、2 hunk ≤~320 行、3 hunk ≤~205 行**；超档（尤其 ≥3 hunk 大文件）有 hunk 丢弃/折叠外漂移风险且可能 APPLIED 假成功——拆 hunk 分次 apply 或整文件重写，并**必须带 `check_cmd`**；~30KB 文件撞 8192 tok 输出墙必挂。
+
 ## code-mode 批量编排（多文件同构修改）
 
 - 并发：`Promise.allSettled` 并发调用；同文件多处须顺序 await（服务端同文件串行化，跨文件真并行）

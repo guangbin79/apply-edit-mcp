@@ -370,6 +370,8 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "", revert_token: 
       - 每处变更上下各带 1–3 行未改动上下文作锚（入口强制校验，双折叠夹变更即拒）；
         文件首尾折叠可省
       - 多处修改合并为一个 snippet（多 hunk 合一），不带 <edit> 标签，只给片段本体
+      - 实测规模档（2026-12-14）：1 hunk ≤~600 行、2 hunk ≤~320 行、3 hunk ≤~205 行内字节级可靠；
+        超档可能静默漂移（APPLIED≠正确），务必配 check_cmd；~30KB 撞输出上限必挂
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
     revert_token: 可选撤销令牌（缺省空串＝普通 apply，不影响既有语义）——传最新 APPLIED
       头部返回的 revert_token 且 path 与该次相同 → 走撤销路（edit_snippet/check_cmd 被忽略），
