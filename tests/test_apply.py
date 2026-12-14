@@ -781,6 +781,17 @@ def test_warning_pins_changed_line_threshold(tmp_path, monkeypatch):
             assert "（未提供 check_cmd，请主模型评审下方 diff）" in out
 
 
+def test_warning_counts_dash_prefix_content_lines(tmp_path, monkeypatch):
+    # B 册回归：`---` 内容行（markdown 水平线）删除不被 diff 头排除误吞——opcode 计数不漏报
+    # （前缀启发式会把 31 实际变更误计 16 → 警告漏发）
+    p = tmp_path / "a.md"
+    p.write_text("\n".join("---" if i % 2 else f"para {i}" for i in range(30)) + "\n")
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("stub\n"))
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    assert "⚠" in out and "无验收网" in out
+
+
 def test_warning_never_on_check_cmd_path(tmp_path, monkeypatch):
     # 大变更 + 有 check_cmd → 头部保持「验收通过」，警告不出现（阈值只管无验收网的路）
     p = tmp_path / "a.py"
