@@ -696,6 +696,30 @@ def test_normalize_folds_protocol_snippet_identity():
     assert server.normalize_folds(s) == s  # 既有协议 snippet 零改动（零回归基线）
 
 
+def test_normalize_folds_same_shape_line_kept():
+    # 同形守卫：原文已含变体字面行＝引用的内容行，不改写（保锚定执法，防静默变异）
+    original = "config = {\n    # ... existing code ...\n    'x': 1,\n}\n"
+    s = "# ... existing code ...\nconfig = {\n    # ... existing code ...\n}\n"
+    assert server.normalize_folds(s, original) == (
+        server.FOLD_MARK + "\nconfig = {\n    # ... existing code ...\n}\n"
+    )  # 首行（原文无同形）归一，引用行逐字保留
+
+
+def test_same_shape_content_line_survives_apply(tmp_path, monkeypatch):
+    # 终闸 B1/C5 构造回归：原文含变体形状内容行作上下文锚，应用后逐字落盘
+    original = "config = {\n    # ... existing code ...\n    'x': 1,\n}\n"
+    merged = "config = {\n    # ... existing code ...\n    'x': 2,\n}\n"
+    p = tmp_path / "a.py"
+    p.write_text(original)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    snippet = (
+        f"{server.FOLD_MARK}\nconfig = {{\n    # ... existing code ...\n    'x': 2,\n}}\n{server.FOLD_MARK}\n"
+    )
+    out = server.apply_edit(str(p), snippet)
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == merged  # `# ...` 字面内容行原样落盘（`#` 未被改写成 `//`）
+
+
 @pytest.mark.parametrize(
     "fold",
     [

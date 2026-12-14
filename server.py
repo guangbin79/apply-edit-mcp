@@ -78,9 +78,17 @@ FOLD_LINE_RE = re.compile(
 mcp = FastMCP("apply-edit")
 
 
-def normalize_folds(edit_snippet: str) -> str:
-    """折叠标记入口归一：变体折叠行 canonicalize 为字面量 FOLD_MARK（保留原缩进），非折叠行逐字保留。"""
-    return FOLD_LINE_RE.sub(lambda m: f"{m['indent']}{FOLD_MARK}", edit_snippet)
+def normalize_folds(edit_snippet: str, original: str = "") -> str:
+    """折叠标记入口归一：变体折叠行 canonicalize 为字面量 FOLD_MARK（保留原缩进），非折叠行逐字保留。
+
+    同形守卫：变体行与原文某行逐字相同时不改写——折叠标记是省略占位，不会逐字出现在原文；
+    同形行按引用的内容行对待（保住锚定执法，防文档/fixture 类字面行被静默改写）。
+    """
+    orig = set(original.splitlines())
+    return FOLD_LINE_RE.sub(
+        lambda m: m.group(0) if m.group(0) in orig else f"{m['indent']}{FOLD_MARK}",
+        edit_snippet,
+    )
 
 
 _locks: dict[str, threading.Lock] = {}
@@ -347,7 +355,7 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
                 "请改用原生小段编辑"
             )
 
-    edit_snippet = normalize_folds(edit_snippet)  # 折叠标记入口归一：变体 canonicalize 后统一走校验/推理/锚定
+    edit_snippet = normalize_folds(edit_snippet, original)  # 折叠标记入口归一：变体 canonicalize 后统一走校验/推理/锚定
 
     missing_ctx = context_missing(original, edit_snippet)  # 入口拦：省一次注定复读的推理
     if missing_ctx:
