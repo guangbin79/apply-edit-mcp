@@ -135,11 +135,11 @@ def _revert(path: str, revert_token: str) -> str:
         try:
             current = p.read_bytes()
         except OSError as e:
-            return f"APPLY FAILED: 撤销读取现文件失败 {e}（未写盘）"
+            return f"APPLY FAILED: 撤销读取现文件失败 {e}（未写盘；token 已消耗不可重试，请以当前文件状态重新编辑）"
         try:
             atomic_write(p, entry[1])
         except OSError as e:
-            return f"APPLY FAILED: 撤销写盘失败 {e}（原子写，原文件未受影响）"
+            return f"APPLY FAILED: 撤销写盘失败 {e}（原子写，原文件未受影响；token 已消耗不可重试）"
     diff = make_diff(p.name, current.decode("utf-8", "replace"), entry[1].decode("utf-8", "replace"))
     return f"REVERTED: 已写回撤销前字节（{p}）\n{clip_head(diff)}"
 
