@@ -346,6 +346,18 @@ def test_prompt_block_no_artifact_blank_line():
     assert server._prompt_block("code", "x") == "<code>\nx\n</code>"  # 无尾换行才补
 
 
+def test_chatml_control_token_clean_fail(tmp_path, monkeypatch):
+    # 文件内容含 <|im_end|> 会被服务端当控制符截断重组 prompt：写盘前干净失败
+    p = tmp_path / "a.txt"
+    p.write_text("chat_template = '<|im_end|>'\n")
+    called = []
+    monkeypatch.setattr(server, "request_merge", lambda o, e: called.append(1) or "")
+    out = server.apply_edit(str(p), "// ... existing code ...\nnew\n// ... existing code ...")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "控制符" in out
+    assert not called  # 不发推理请求
+    assert p.read_text() == "chat_template = '<|im_end|>'\n"  # 字节不变
+
+
 def _conn_env(tmp_path, monkeypatch, alive):
     def boom(o, e):
         raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:1/v1"))

@@ -281,6 +281,13 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
         original = raw.decode("utf-8")  # 字节解码，保留 CRLF，不做 universal-newlines 归一
     except (UnicodeDecodeError, OSError) as e:
         return f"APPLY FAILED: 读取失败 {e}"
+    for tok in ("<|im_start|>", "<|im_end|>"):
+        # 控制符在服务端按特殊 token 解析，会提前终止 user 轮、重组手拼 prompt（复读/错写风险）
+        if tok in original or tok in edit_snippet:
+            return (
+                f"APPLY FAILED: 内容含 chatml 控制符 {tok}，会被服务端截断重组 prompt；"
+                "请改用原生小段编辑"
+            )
 
     with _lock_for(str(p)):  # 同文件串行，防并发丢失更新/回滚互抹
         try:
