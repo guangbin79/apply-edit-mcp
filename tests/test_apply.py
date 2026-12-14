@@ -253,7 +253,7 @@ def _conn_env(tmp_path, monkeypatch, alive):
     p.write_text(ORIGINAL)
     monkeypatch.setattr(server, "request_merge", boom)
     monkeypatch.setattr(server, "backend_alive", lambda timeout=3.0: alive)
-    monkeypatch.setattr(server, "APPLY_START_UNIT", "")  # 隔离：不走真实 systemctl
+    monkeypatch.setattr(server, "APPLY_START_CMD", "")  # 隔离：不触发按需拉起
     fatal = []
     monkeypatch.setattr(server, "_arm_fatal_exit", lambda: fatal.append(1))
     return server.apply_edit(str(p), "snippet"), fatal, p
@@ -304,7 +304,7 @@ def test_startup_gate_dead_backend_refuses(monkeypatch):
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: sp_run.append(a))
     monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
     monkeypatch.setattr(server, "backend_alive", lambda *a, **k: False)
-    monkeypatch.setattr(server, "APPLY_START_UNIT", "")
+    monkeypatch.setattr(server, "APPLY_START_CMD", "")
     with pytest.raises(SystemExit) as ei:
         server.main()
     assert ei.value.code == 1 and not sp_run and not mcp_run
@@ -316,13 +316,65 @@ def test_startup_gate_alive_backend_enters_run(monkeypatch):
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: sp_run.append(a))
     monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
     monkeypatch.setattr(server, "backend_alive", lambda *a, **k: True)
-    server.main()  # a5：探针活→进 mcp.run，零 systemctl
+    server.main()  # a5：探针活→进 mcp.run，零拉起
     assert mcp_run == [1] and not sp_run
 
-    probes = iter([False, True])  # a6：探针死→systemctl 拉起→复探活→进 run（重试环在 backend_alive 内，见上测）
+def test_start_cmd_invoked_at_startup_gate(monkeypatch):
+    # a6：探针死→APPLY_START_CMD 拉起恰一次（命令串原样）→复探活→进 mcp.run
+    sp_run, mcp_run = [], []
+    monkeypatch.setattr(server.subprocess, "run", lambda cmd, **k: sp_run.append(cmd))
+    monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
+    probes = iter([False, True])
     monkeypatch.setattr(server, "backend_alive", lambda *a, **k: next(probes))
-    monkeypatch.setattr(server, "APPLY_START_UNIT", "apply-backend.service")
-    monkeypatch.setattr(server.subprocess, "run", lambda argv, **kw: sp_run.append(argv) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(server, "APPLY_START_CMD", "echo pull-up")
+    monkeypatch.setattr(server, "_start_attempted", False)
     server.main()
-    assert mcp_run == [1, 1]
-    assert sp_run == [["systemctl", "--user", "start", "apply-backend.service"]]
+    assert mcp_run == [1] and sp_run == ["echo pull-up"]
+
+
+def test_start_cmd_timeout_not_crash(monkeypatch):
+    # a6：拉起超时→按失败续探，干净拒启（SystemExit 1）不掀进程
+    sp_run, mcp_run = [], []
+    def timeout_run(cmd, **k):
+        sp_run.append(cmd)
+        raise server.subprocess.TimeoutExpired(cmd, 30)
+    monkeypatch.setattr(server.subprocess, "run", timeout_run)
+    monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: False)
+    monkeypatch.setattr(server, "APPLY_START_CMD", "sleep 99")
+    monkeypatch.setattr(server, "_start_attempted", False)
+    with pytest.raises(SystemExit) as ei:
+        server.main()
+    assert ei.value.code == 1 and not mcp_run and sp_run == ["sleep 99"]
+
+
+def test_start_cmd_empty_no_invoke(monkeypatch):
+    # a7：APPLY_START_CMD 空→零拉起，恒死仍干净拒启
+    sp_run, mcp_run = [], []
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: sp_run.append(a))
+    monkeypatch.setattr(server.mcp, "run", lambda: mcp_run.append(1))
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: False)
+    monkeypatch.setattr(server, "APPLY_START_CMD", "")
+    with pytest.raises(SystemExit) as ei:
+        server.main()
+    assert ei.value.code == 1 and not sp_run and not mcp_run
+
+
+def test_start_cmd_invoked_when_backend_dead(tmp_path, monkeypatch):
+    # 调用期：探针死→APPLY_START_CMD 拉起恰一次→复探活→留守不自杀
+    def boom(o, e):
+        raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:1/v1"))
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", boom)
+    probes = iter([False, True])
+    monkeypatch.setattr(server, "backend_alive", lambda *a, **k: next(probes))
+    sp_run = []
+    monkeypatch.setattr(server.subprocess, "run", lambda cmd, **k: sp_run.append(cmd))
+    monkeypatch.setattr(server, "APPLY_START_CMD", "echo pull-up")
+    monkeypatch.setattr(server, "_start_attempted", False)
+    fatal = []
+    monkeypatch.setattr(server, "_arm_fatal_exit", lambda: fatal.append(1))
+    out = server.apply_edit(str(p), "snippet")
+    assert "APPLY FAILED: 推理服务错误 APIConnectionError" in out  # 复活→留守
+    assert not fatal and p.read_text() == ORIGINAL and sp_run == ["echo pull-up"]

@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # 启动 Osmosis-Apply 推理服务（默认 GPU_PY 共享模式；C 构建为显式兜底）
 # gated 模型需先 hf auth login 或 export HF_TOKEN=...
+# 子命令：run [-- <shell命令>] 前台 supervisor｜start [-- ...] 后台拉起｜stop｜status；无参＝原前台直启
 set -euo pipefail
 
 PORT="${PORT:-9931}"
 QUANT="${QUANT:-F16}"   # 显存紧张时 QUANT=Q4_K_M ./serve.sh（仅 C 构建在线模式有效）
 WEB_DEPS="uvicorn fastapi pydantic-settings sse-starlette starlette-context diskcache jinja2 numpy"
 PRINT=0; [ "${1:-}" = "--print-cmd" ] && PRINT=1   # --print-cmd：只打印解析结果不 exec（运维/验收两用）
+STATE_DIR="${SERVE_STATE_DIR:-$HOME/.local/state/apply-edit-serve}"
 
-# run：--print-cmd 时 %q 逐参引用打印（shell 可回放），否则 exec
-run() { if [ "$PRINT" -eq 1 ]; then printf '%q ' "$@"; printf '\n'; else exec "$@"; fi; }
+SUB="${1:-}"; OVERRIDE=""
+if [ "$SUB" = "run" ] || [ "$SUB" = "start" ]; then shift; [ "${1:-}" = "--" ] && { shift; OVERRIDE="$*"; }; fi   # -- 后为自定 shell 命令（测试缝）
+
+CMD=(); run() { CMD+=("$@"); }   # 解析收集：--print-cmd 打印／无参 exec／run 交 supervise（见 dispatch）
 
 gpu_ensure_venv() {  # $1=版本（如 3.12）；已有 venv 版本漂移则重建，防 stale venv 启动必炸
     if [ ! -x .gpu-venv/bin/python ] || [ "$(.gpu-venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" != "$1" ]; then
@@ -22,6 +26,86 @@ gpu_ensure_deps() {  # web 层依赖齐全即跳过（幂等、离线友好）
     .gpu-venv/bin/python -c 'import uvicorn,fastapi,pydantic_settings,sse_starlette,starlette_context,diskcache,jinja2,numpy' 2>/dev/null \
         || uv pip install --python .gpu-venv/bin/python $WEB_DEPS
 }
+
+# run 子命令族（bash+coreutils 便携；定义先于短路使用）
+
+dispatch() {  # 解析收口：--print-cmd 打印／run 看护／其余 exec，必有出口
+    if [ "$PRINT" -eq 1 ]; then printf '%q ' "${CMD[@]}"; printf '\n'; exit 0; fi
+    if [ "$SUB" = "run" ]; then supervise "${CMD[@]}"; exit 0; fi
+    exec "${CMD[@]}"
+}
+
+supervise() {  # 前台看护 $@=后端命令字：输出入 backend.log；非零退出单行记 crash.log＋tail 日志；绝不自动重启
+    mkdir -p "$STATE_DIR"
+    "$@" >>"$STATE_DIR/backend.log" 2>&1 &
+    local pid=$! rc=0 sig="-" cmd
+    printf '%s\n' "$pid" >"$STATE_DIR/backend.pid"
+    wait "$pid" || rc=$?
+    rm -f "$STATE_DIR/backend.pid"
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -gt 128 ] && sig=$(kill -l $((rc - 128)) 2>/dev/null) || sig="-"
+        cmd="$*"; cmd=${cmd//$'\n'/ }   # 压单行防 crash.log 拆行
+        printf '[crash] ts=%s exit=%d signal=%s cmd=%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$rc" "$sig" "$cmd" >>"$STATE_DIR/crash.log"
+        tail -20 "$STATE_DIR/backend.log" >&2
+    fi
+    return "$rc"
+}
+
+cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理；start.lock mkdir 互斥防并发双开
+    mkdir -p "$STATE_DIR"
+    if ! mkdir "$STATE_DIR/start.lock" 2>/dev/null; then echo "serve.sh: start.lock 被占（并发 start？），放弃" >&2; exit 1; fi
+    local spid="" n=0
+    if [ -f "$STATE_DIR/serve.pid" ]; then
+        spid=$(cat "$STATE_DIR/serve.pid")
+        if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+            echo "serve.sh: supervisor 已存活 pid=$spid，幂等返回"
+            rmdir "$STATE_DIR/start.lock"
+            return 0
+        fi
+        rm -f "$STATE_DIR/serve.pid"   # 陈旧 pidfile（进程已死）
+    fi
+    if [ -n "$OVERRIDE" ]; then set -- run -- "$OVERRIDE"; else set -- run; fi   # run 子进程自解析，父进程不做 GPU prep
+    nohup bash "$0" "$@" >>"$STATE_DIR/serve.log" 2>&1 &
+    disown
+    spid=$!
+    printf '%s\n' "$spid" >"$STATE_DIR/serve.pid"
+    n=0; while [ ! -f "$STATE_DIR/backend.pid" ] && [ "$n" -lt 30 ]; do sleep 0.1; n=$((n + 1)); done   # 等 run 落 backend.pid（防验收竞态，至多 3s）
+    echo "serve.sh: 已后台拉起 supervisor pid=$spid（日志 $STATE_DIR/serve.log）"
+    rmdir "$STATE_DIR/start.lock"
+}
+
+alive() { local p; for p in "$@"; do if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then return 0; fi; done; return 1; }
+
+cmd_stop() {  # TERM supervisor→TERM backend→至多 5s→KILL 兜底→均确认死后才清 pidfile
+    local spid="" bpid="" p n=0
+    [ -f "$STATE_DIR/serve.pid" ] && spid=$(cat "$STATE_DIR/serve.pid")
+    [ -f "$STATE_DIR/backend.pid" ] && bpid=$(cat "$STATE_DIR/backend.pid")
+    for p in "$spid" "$bpid"; do if alive "$p"; then kill -TERM "$p" 2>/dev/null || true; fi; done
+    while alive "$spid" "$bpid" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done   # TERM 后至多 5s
+    for p in "$spid" "$bpid"; do if alive "$p"; then kill -KILL "$p" 2>/dev/null || true; fi; done   # KILL 兜底
+    n=0; while alive "$spid" "$bpid" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    for p in "$spid" "$bpid"; do   # 确认均已死才动 pidfile
+        if alive "$p"; then echo "serve.sh: pid $p 仍未死亡，保留 pidfile 供排查" >&2; exit 1; fi
+    done
+    rm -f "$STATE_DIR/serve.pid" "$STATE_DIR/backend.pid"
+    rmdir "$STATE_DIR/start.lock" 2>/dev/null || true
+    echo "serve.sh: 已停止"
+}
+
+cmd_status() {
+    local spid=""
+    [ -f "$STATE_DIR/serve.pid" ] && spid=$(cat "$STATE_DIR/serve.pid")
+    if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then echo "running pid=$spid"; else echo "stopped"; fi
+    [ -f "$STATE_DIR/crash.log" ] && grep '^\[crash\]' "$STATE_DIR/crash.log" | tail -1 || true   # 最近一条崩溃
+}
+
+# 不依赖后端解析的路径先行短路：stop/status（未装 llama.cpp 也要能停/查）、start（子进程自解析）、run -- 测试缝
+case "$SUB" in
+    stop) cmd_stop; exit ;;
+    status) cmd_status; exit ;;
+esac
+if [ "$SUB" = "start" ]; then cmd_start; exit; fi
+if [ -n "$OVERRIDE" ]; then supervise bash -c "$OVERRIDE"; exit 0; fi   # set -e 下非零即带码退出
 
 # 默认路线 GPU_PY：wheel 源三级探测（解析结果 stderr 可见）——① .gpu-venv 内已有可用 llama_cpp（import 实证，悬空/损坏 symlink 不算）② 共享源软链复用（机会性借用，非硬依赖）③ 自装成为所有者：默认共享轮子缓存 ~/.local/backups/llama_cpp_python-*.whl（GPU_WHEEL 可覆盖）；全无落 C 兜底
 GPU_KIND=none
@@ -51,7 +135,7 @@ if [ "${C_BUILD:-}" != "1" ] && [ "$GPU_KIND" != "none" ]; then
         fi
         run .gpu-venv/bin/python -m llama_cpp.server --model "$GGUF" \
             --n_gpu_layers -1 --n_ctx 16384 --host 127.0.0.1 --port "$PORT"
-        exit 0
+        dispatch
     fi
 fi
 
@@ -68,3 +152,4 @@ else
     # -hf 在线模式：需要 HTTPS 支持的构建 + gated 模型需 HF_TOKEN
     run llama-server -hf "osmosis-ai/Osmosis-Apply-1.7B:${QUANT}" --port "$PORT" -ngl -1
 fi
+dispatch

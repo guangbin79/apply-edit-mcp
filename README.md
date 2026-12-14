@@ -60,6 +60,17 @@ C_BUILD=1 ./serve.sh   # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显�
 #   MODEL_PATH 模式默认纯 CPU；GPU 构建下用 GPU_LAYERS=99 MODEL_PATH=... C_BUILD=1 ./serve.sh 启用 GPU
 ```
 
+### 服务管理（serve.sh 子命令，便携 bash+coreutils，无 systemd 依赖）
+
+```bash
+./serve.sh run             # 前台 supervisor：解析后端命令并看护；崩溃在 crash.log 记单行 [crash]（exit/signal/cmd），绝不自动重启
+./serve.sh start           # 后台拉起 run（nohup+disown）；存活幂等返回，陈旧 pidfile 自动清理，start.lock 互斥防并发双开
+./serve.sh stop            # TERM→至多等 5s→KILL 兜底，确认 supervisor 与后端均死后才清 pidfile
+./serve.sh status          # running pid=N / stopped ＋ 最近一条 [crash] 记录
+```
+
+状态目录 `$SERVE_STATE_DIR`（缺省 `~/.local/state/apply-edit-serve/`）：`backend.log`（后端输出）、`backend.pid`、`serve.pid`、`crash.log`（崩溃原因）。`run`/`start` 支持 `-- <shell命令>` 覆盖为自定命令（测试缝/自定义后端）。
+
 ## 使用协议
 
 - 输入：`path`（绝对路径）+ `edit_snippet`（`// ... existing code ...` 折叠 + 上下文锚定行，详见 skill）+ 可选 `check_cmd`
@@ -68,7 +79,7 @@ C_BUILD=1 ./serve.sh   # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显�
 - `check_cmd` 由**调用方**提供本项目的验收命令，工具自身不含任何项目 lint/测试知识（避免与 harness 既有门禁逻辑漂移）；check 输出非 UTF-8 时容错解码，不影响回滚
 - 信任边界：`path` 无工作区约束（调用方负责，勿指敏感文件）；同文件调用串行化，编辑期间被外部修改会干净失败而非覆盖
 
-环境变量：`APPLY_BASE_URL`、`APPLY_MODEL`、`APPLY_MAX_TOKENS`（默认 8192）、`APPLY_CHECK_TIMEOUT`（默认 120s）、`APPLY_ALLOW_REMOTE`（默认关：BASE_URL 指向非本机时拒绝执行——**远端端点会收到文件全文**，确认风险后设 `=1`）。
+环境变量：`APPLY_BASE_URL`、`APPLY_MODEL`、`APPLY_MAX_TOKENS`（默认 8192）、`APPLY_CHECK_TIMEOUT`（默认 120s）、`APPLY_ALLOW_REMOTE`（默认关：BASE_URL 指向非本机时拒绝执行——**远端端点会收到文件全文**，确认风险后设 `=1`）、`APPLY_START_CMD`（后端死时按需拉起一次的 shell 命令，如 `serve.sh start`；30s 超时，每进程至多一次，不做自动重启）。
 
 ## 适用场景与反模式
 

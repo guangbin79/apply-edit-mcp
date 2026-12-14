@@ -27,7 +27,7 @@ MODEL = os.environ.get("APPLY_MODEL", "local")
 MAX_TOKENS = int(os.environ.get("APPLY_MAX_TOKENS", "8192"))
 CHECK_TIMEOUT = int(os.environ.get("APPLY_CHECK_TIMEOUT", "120"))
 RESTART_GRACE = float(os.environ.get("APPLY_RESTART_GRACE", "2"))
-APPLY_START_UNIT = os.environ.get("APPLY_START_UNIT", "")
+APPLY_START_CMD = os.environ.get("APPLY_START_CMD", "")
 DIFF_CLIP = 4000
 
 # Osmosis-Apply-1.7B 官方训练系统提示，勿改（分布外改写会降低转录保真率）
@@ -116,13 +116,19 @@ def backend_alive(timeout: float = 3.0, attempts: int = 1) -> bool:
     return False
 
 
-def _try_restart_backend() -> bool:
-    # systemctl --user 按需拉起；未配单元/非零/超时/二进制缺失(OSError)→False（调用方短路走失败路径）
-    if not APPLY_START_UNIT:
+_start_attempted = False  # 卫哨：每进程生命周期至多拉起一次，防探活循环变相自动重启
+
+
+def _try_start_backend() -> bool:
+    # 任意 shell 命令按需拉起（便携，替代旧 systemctl 单元）；未配/已拉起过/非零/超时/缺失→False（调用方续探走失败路径）
+    global _start_attempted
+    if not APPLY_START_CMD or _start_attempted:
         return False
+    _start_attempted = True
     try:
-        return subprocess.run(["systemctl", "--user", "start", APPLY_START_UNIT], timeout=15, capture_output=True).returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+        subprocess.run(APPLY_START_CMD, shell=True, timeout=30, capture_output=True, check=True)
+        return True
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
         return False
 
 
@@ -236,10 +242,10 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
         try:
             response = request_merge(original, edit_snippet)
         except APIConnectionError as e:
-            # 连接错误＝后端可能已死：复核探活（按需 systemctl 拉起）；仍死→武装自杀让前台见断连
+            # 连接错误＝后端可能已死：复核探活（按需拉起一次）；仍死→武装自杀让前台见断连
             alive = backend_alive()
-            if not alive and APPLY_START_UNIT:
-                alive = _try_restart_backend() and backend_alive(attempts=6)
+            if not alive and APPLY_START_CMD:
+                alive = _try_start_backend() and backend_alive(attempts=6)
             if alive:
                 return f"APPLY FAILED: 推理服务错误 APIConnectionError: {e}"
             _arm_fatal_exit()
@@ -294,9 +300,9 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
 
 
 def main() -> None:
-    alive = backend_alive(attempts=6) or (APPLY_START_UNIT and _try_restart_backend() and backend_alive(attempts=6))
+    alive = backend_alive(attempts=6) or (APPLY_START_CMD and _try_start_backend() and backend_alive(attempts=6))
     if not alive:
-        sys.stderr.write(f"[apply-edit-mcp] 后端不可达 {BASE_URL}，MCP 拒绝启动（可 systemctl --user start {APPLY_START_UNIT or '<unit>'} 按需拉起；熔断 failed 态先 reset-failed）\n")
+        sys.stderr.write(f"[apply-edit-mcp] 后端不可达 {BASE_URL}，MCP 拒绝启动（可设 APPLY_START_CMD=<拉起命令>，探针死时按需拉起一次；或 ./serve.sh start）\n")
         sys.exit(1)
     mcp.run()
 
