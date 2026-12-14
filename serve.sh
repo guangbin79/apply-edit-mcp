@@ -55,8 +55,7 @@ cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理�
     local spid="" n=0 lpid=""
     while ! mkdir "$STATE_DIR/start.lock" 2>/dev/null; do
         lpid=$(pid_of "$STATE_DIR/start.lock/holder") || lpid=""
-        if alive "$lpid"; then echo "serve.sh: start.lock 被占（并发 start？），放弃" >&2; exit 1; fi
-        rm -rf "$STATE_DIR/start.lock"
+        if [ -n "$lpid" ] && ! alive "$lpid"; then rm -rf "$STATE_DIR/start.lock"; else echo "serve.sh: start.lock 被占（并发 start？持有者不明可查 start.lock/holder），放弃" >&2; exit 1; fi   # 持有者死才夺；缺失=在途窗口，拒启防拆活锁
     done
     printf '%s\n' "$$" >"$STATE_DIR/start.lock/holder"
     if [ -f "$STATE_DIR/serve.pid" ]; then
@@ -79,7 +78,8 @@ cmd_start() {  # nohup 后台拉起 run；存活幂等；陈旧 pidfile 清理�
 }
 
 pid_of() { local v; v=$(cat "$1" 2>/dev/null || true); case "$v" in ''|*[!0-9]*) return 1;; esac; printf '%s\n' "$v"; }   # pidfile 只认纯数字，防垃圾/-1 进 kill
-alive() { local p st; for p in "$@"; do st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " \t"); if [ -n "$p" ] && [ -n "$st" ] && [ "${st#Z}" = "$st" ]; then return 0; fi; done; return 1; }   # Z(zombie) 视为死亡
+PS_STAT=0; ps -o stat= -p $$ >/dev/null 2>&1 && PS_STAT=1   # busybox ps 无 -p→回退 kill -0（zombie 盲区仅限该环境）
+alive() { local p st; for p in "$@"; do if [ -n "$p" ]; then if [ "$PS_STAT" = 1 ]; then st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " \t"); if [ -n "$st" ] && [ "${st#Z}" = "$st" ]; then return 0; fi; else kill -0 "$p" 2>/dev/null && return 0; fi; fi; done; return 1; }   # Z(zombie) 视为死亡
 
 cmd_stop() {  # TERM supervisor→TERM backend→至多 5s→KILL 兜底→均确认死后才清 pidfile
     local spid="" bpid="" p n=0 lpid=""
@@ -94,14 +94,14 @@ cmd_stop() {  # TERM supervisor→TERM backend→至多 5s→KILL 兜底→均�
     done
     rm -f "$STATE_DIR/serve.pid" "$STATE_DIR/backend.pid"
     lpid=$(pid_of "$STATE_DIR/start.lock/holder") || lpid=""
-    alive "$lpid" || rm -rf "$STATE_DIR/start.lock"   # 在途锁保留，残锁清
+    if [ -n "$lpid" ] && ! alive "$lpid"; then rm -rf "$STATE_DIR/start.lock"; fi   # 持有者死才清；缺失/在途保
     echo "serve.sh: 已停止"
 }
 
 cmd_status() {
     local spid=""
     [ -f "$STATE_DIR/serve.pid" ] && spid=$(pid_of "$STATE_DIR/serve.pid") || spid=""
-    if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then echo "running pid=$spid"; else echo "stopped"; fi
+    if alive "$spid"; then echo "running pid=$spid"; else echo "stopped"; fi
     [ -f "$STATE_DIR/crash.log" ] && grep '^\[crash\]' "$STATE_DIR/crash.log" | tail -1 || true   # 最近一条崩溃
 }
 
