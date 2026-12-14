@@ -792,6 +792,17 @@ def test_warning_counts_dash_prefix_content_lines(tmp_path, monkeypatch):
     assert "⚠" in out and "无验收网" in out
 
 
+def test_warning_counts_terminator_only_rewrite(tmp_path, monkeypatch):
+    # R2 回归：CRLF→LF 整文件换行改写（每行字节不同，diff 全行 +/-）不得计 0 漏报——
+    # 计数切行须与 make_diff 同源 keepends=True（无 keepends 时 60 变更被计 0）
+    p = tmp_path / "a.txt"
+    p.write_bytes(b"line\r\n" * 30)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("line\n" * 30))
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    assert "⚠" in out and "约 60 行" in out
+
+
 def test_warning_never_on_check_cmd_path(tmp_path, monkeypatch):
     # 大变更 + 有 check_cmd → 头部保持「验收通过」，警告不出现（阈值只管无验收网的路）
     p = tmp_path / "a.py"

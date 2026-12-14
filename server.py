@@ -440,12 +440,13 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
         # 内容行 >40 → advisory（纯提示，不影响判拒）。40/20 为单次合并实测可靠阈值。
         head = f"APPLIED{'，验收通过' if check_cmd else '（未提供 check_cmd，请主模型评审下方 diff）'}"
         if not check_cmd:
-            # 变更行数＝删除+新增，用与 make_diff 同源的 SequenceMatcher opcode 计数：
-            # 行前缀启发式会被 `--`/`++` 开头的内容行（markdown 水平线等）误判为 +++/--- 头而漏计
+            # 变更行数＝删除+新增，用与 make_diff 同源的 SequenceMatcher opcode 计数（keepends=True
+            # 与 make_diff 的切行逐字一致）：行前缀启发式会被 `--`/`++` 开头内容行误判为 diff 头漏计；
+            # 无 keepends 则换行符改写（CRLF→LF）整文件会被计 0
             changed = sum(
                 (i2 - i1) + (j2 - j1)
                 for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                    None, original.splitlines(), merged.splitlines()
+                    None, original.splitlines(keepends=True), merged.splitlines(keepends=True)
                 ).get_opcodes()
                 if tag != "equal"
             )
