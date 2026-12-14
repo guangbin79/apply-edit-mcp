@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -100,6 +101,41 @@ _locks_guard = threading.Lock()
 def _lock_for(key: str) -> threading.Lock:
     with _locks_guard:
         return _locks.setdefault(key, threading.Lock())
+
+
+# revert 撤销面：APPLIED 成功后的 pre-image 内存表（key=token, value=(path, 原文件字节)）；
+# 仅内存态——server 重启即全部失效（apply_edit docstring 声明的限制），64 条 FIFO 逐出防内存增长
+REVERT_LIMIT = 64
+_pre_images: dict[str, tuple[Path, bytes]] = {}
+_REJECT_TOKEN = "APPLY FAILED: revert_token 无效或已用（单次有效，撤销请以最新 APPLIED 返回的 token 重调）"
+
+
+def _store_pre_image(p: Path, raw: bytes) -> str:
+    tok = uuid.uuid4().hex[:8]
+    _pre_images[tok] = (p, raw)
+    while len(_pre_images) > REVERT_LIMIT:
+        del _pre_images[next(iter(_pre_images))]  # dict 保插入序 → 首键即最老（FIFO）
+    return tok
+
+
+def _revert(path: str, revert_token: str) -> str:
+    """撤销路：token 与 path 双命中 → 同文件锁内原子写回 pre-image 并清除 token；
+    未知/已用/路径不符统一拒（不区分、不枚举有效 token，防探测）。"""
+    p = Path(path).expanduser().resolve()
+    entry = _pre_images.get(revert_token)
+    if entry is None or entry[0] != p:
+        return _REJECT_TOKEN
+    with _lock_for(str(p)):
+        if _pre_images.get(revert_token) is not entry:  # 并发同 token 双撤：锁内复核，先到先得
+            return _REJECT_TOKEN
+        try:
+            current = p.read_bytes()
+            atomic_write(p, entry[1])
+        except OSError as e:
+            return f"APPLY FAILED: 撤销写盘失败 {e}（原子写，原文件未受影响）"
+        del _pre_images[revert_token]
+    diff = make_diff(p.name, current.decode("utf-8", "replace"), entry[1].decode("utf-8", "replace"))
+    return f"REVERTED: 已写回撤销前字节（{p}）\n{clip_head(diff)}"
 
 
 def extract_code(response: str) -> str | None:
@@ -303,7 +339,7 @@ def _audit(path: str, check_cmd: str, outcome: str, dur: float) -> None:
 
 
 @mcp.tool()
-def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
+def apply_edit(path: str, edit_snippet: str, check_cmd: str = "", revert_token: str = "") -> str:
     """把主模型产出的 lazy edit snippet 忠实应用到文件。
 
     path: 目标文件绝对路径（无工作区约束，信任边界在调用方，勿指向敏感文件）。
@@ -313,18 +349,22 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
         文件首尾折叠可省
       - 多处修改合并为一个 snippet（多 hunk 合一），不带 <edit> 标签，只给片段本体
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
+    revert_token: 可选撤销令牌（缺省空串＝普通 apply，不影响既有语义）——传最新 APPLIED
+      头部返回的 revert_token 且 path 与该次相同 → 同文件锁内原子写回该次 apply 前字节，
+      返回 REVERTED + 撤销 diff，token 单次有效（用后即清）。仅内存态：server 重启全部
+      失效；容量 64 条 FIFO 逐出。未知/已用/路径不符一律统一拒（不枚举有效 token，防探测）。
     返回统一带 [apply-edit-mcp] 前缀的 unified diff（超长头部截断并显式标记）+ 验收结果；
     失败时原文件字节不变。每次调用向 stderr 写一行审计（ts/dur/path/check_cmd/outcome）。
     连续失败按 apply-edit skill 路由表回退原生 edit 或整文件重写，勿原样重试。
     """
     t0 = time.monotonic()
     try:
-        result = _apply_edit(path, edit_snippet, check_cmd)
+        result = _revert(path, revert_token) if revert_token else _apply_edit(path, edit_snippet, check_cmd)
     except Exception:  # 异常逃逸也留痕（契约＝每次调用一行），落痕后原样上抛
         _audit(path, check_cmd, "ERROR", time.monotonic() - t0)
         raise
     outcome = next(
-        (k for k in ("APPLY FAILED", "CHECK FAILED", "CRITICAL", "NOOP", "APPLIED") if result.startswith(k)),
+        (k for k in ("APPLY FAILED", "CHECK FAILED", "CRITICAL", "NOOP", "REVERTED", "APPLIED") if result.startswith(k)),
         "UNKNOWN",
     )
     _audit(path, check_cmd, outcome, time.monotonic() - t0)
@@ -456,7 +496,8 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
             n_lines = sum(1 for ln in edit_snippet.splitlines() if ln.strip())
             if n_lines > 40:
                 head += f"\n提示：snippet 未折叠且内容 {n_lines} 行——40 行为单次合并实测可靠上限，建议拆多次顺序 apply"
-        return f"{head}\n{clip_head(diff)}"
+        tok = _store_pre_image(p, raw)  # APPLIED 才产 token：CHECK FAILED/NOOP/失败路不入表
+        return f"{head}\nrevert_token={tok}（撤销：同 path 传 revert_token 重调）\n{clip_head(diff)}"
 
 
 def main() -> None:

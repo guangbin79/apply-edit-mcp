@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -810,3 +811,120 @@ def test_warning_never_on_check_cmd_path(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "request_merge", lambda o, e: resp("\n".join(f"b{i}" for i in range(30)) + "\n"))
     out = server.apply_edit(str(p), "snippet", check_cmd="true")
     assert "验收通过" in out and "⚠" not in out
+
+
+# ---- revert_last 撤销面（ag-65b97b：token 化 pre-image 内存回滚）----
+
+@pytest.fixture(autouse=True)
+def _clean_pre_images():
+    # 撤销表是模块级内存态，逐测清空防串扰
+    server._pre_images.clear()
+    yield
+    server._pre_images.clear()
+
+
+def _tok_of(out: str) -> str:
+    return re.search(r"revert_token=([0-9a-f]{8})", out).group(1)
+
+
+def _apply_ok(tmp_path, monkeypatch, name="a.py", content=ORIGINAL, merged=MERGED):
+    p = tmp_path / name
+    p.write_text(content)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    out = server.apply_edit(str(p), "snippet")
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    return p, _tok_of(out)
+
+
+def test_apply_success_returns_revert_token(tmp_path, monkeypatch):
+    # 缺省参数既有语义不变（零回归哨兵），但 APPLIED 头部带撤销令牌行
+    p, tok = _apply_ok(tmp_path, monkeypatch)
+    assert re.fullmatch(r"[0-9a-f]{8}", tok)
+    assert p.read_text() == MERGED
+
+
+def test_revert_restores_pre_image_bytes(tmp_path, monkeypatch):
+    p, tok = _apply_ok(tmp_path, monkeypatch)
+    out = server.apply_edit(str(p), "snippet", revert_token=tok)
+    assert out.startswith("[apply-edit-mcp] REVERTED") and f"a/{p.name}" in out  # 撤销 diff
+    assert p.read_bytes() == ORIGINAL.encode()  # 回原文字节
+    assert tok not in server._pre_images  # 用后即清
+    out2 = server.apply_edit(str(p), "snippet", revert_token=tok)
+    assert out2.startswith("[apply-edit-mcp] APPLY FAILED")  # 已用 token 二次撤销拒
+    assert p.read_bytes() == ORIGINAL.encode()
+
+
+def test_revert_restores_crlf_bytes(tmp_path, monkeypatch):
+    # CRLF 文件：撤销必须字节级还原，不做 LF 归一
+    raw = b"a\r\nb\r\n"
+    p = tmp_path / "a.txt"
+    p.write_bytes(raw)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\r\nb\r\nc\r\n"))
+    out = server.apply_edit(str(p), "snippet")
+    assert server.apply_edit(str(p), "snippet", revert_token=_tok_of(out)).startswith("[apply-edit-mcp] REVERTED")
+    assert p.read_bytes() == raw
+
+
+def test_revert_wrong_token_rejected_without_enumeration(tmp_path, monkeypatch):
+    # 未知 token 统一拒（防探测：不区分未知/已用/路径不符，不枚举有效 token），文件不动
+    p, _ = _apply_ok(tmp_path, monkeypatch)
+    out = server.apply_edit(str(p), "snippet", revert_token="deadbeef")
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
+    assert p.read_text() == MERGED
+    out2 = server.apply_edit(str(tmp_path / "b.py"), "snippet", revert_token="00000000")
+    assert out2.startswith("[apply-edit-mcp] APPLY FAILED")
+
+
+def test_revert_path_mismatch_rejected(tmp_path, monkeypatch):
+    # path 与 token 不同时命中 → 拒，两文件均不动
+    p, tok = _apply_ok(tmp_path, monkeypatch)
+    other = tmp_path / "b.py"
+    other.write_text(MERGED)
+    out = server.apply_edit(str(other), "snippet", revert_token=tok)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
+    assert p.read_text() == MERGED and other.read_text() == MERGED
+
+
+def test_check_failed_produces_no_token(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(MERGED))
+    out = server.apply_edit(str(p), "snippet", check_cmd="false")
+    assert out.startswith("[apply-edit-mcp] CHECK FAILED")
+    assert "revert_token=" not in out
+    assert not server._pre_images  # CHECK FAILED 不产 token
+
+
+def test_noop_and_apply_failed_produce_no_token(tmp_path, monkeypatch):
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(ORIGINAL))
+    out = server.apply_edit(str(p), "snippet")  # NOOP
+    assert out.startswith("[apply-edit-mcp] NOOP") and "revert_token=" not in out
+    assert not server._pre_images
+    server.apply_edit(str(tmp_path / "nope.py"), "x")  # APPLY FAILED（文件不存在）
+    assert not server._pre_images
+
+
+def test_fifo_evicts_beyond_64(tmp_path, monkeypatch):
+    # 容量上限 64：第 65 条入表逐出最老（FIFO），被逐出 token 撤销拒且不写盘
+    tokens = []
+    for i in range(65):
+        _p, tok = _apply_ok(tmp_path, monkeypatch, name=f"f{i}.py")
+        tokens.append(tok)
+    assert len(server._pre_images) == 64
+    assert tokens[0] not in server._pre_images and tokens[1] in server._pre_images
+    assert tokens[-1] in server._pre_images
+    out = server.apply_edit(str(tmp_path / "f0.py"), "snippet", revert_token=tokens[0])
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED")
+    assert (tmp_path / "f0.py").read_text() == MERGED
+
+
+def test_reverted_audit_line(tmp_path, monkeypatch, capsys):
+    # 撤销路审计行 outcome=REVERTED
+    p, tok = _apply_ok(tmp_path, monkeypatch)
+    capsys.readouterr()  # 丢弃 APPLIED 的审计行
+    out = server.apply_edit(str(p), "snippet", revert_token=tok)
+    assert out.startswith("[apply-edit-mcp] REVERTED")
+    line = _audit_line(capsys)
+    assert "outcome=REVERTED" in line and f"path={str(p)!r}" in line
