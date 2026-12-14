@@ -26,16 +26,36 @@ git clone <本仓> && cd apply-edit-mcp
 
 再把 `examples/mcp.json` 的 `mcp` 段**合并**进 `opencode.json`（勿覆盖既有配置）。
 
-### 安装推理服务（llama.cpp）
+### 安装推理服务（默认 GPU_PY：llama_cpp.server 共享模式，零系统安装）
+
+默认路线复用 silicon-memory venv 的 CUDA 版 llama_cpp wheel（自带 libggml-cuda + runtime，无需系统 toolkit），serve.sh 自动探测并幂等兜建 .gpu-venv（wheel 软链复用，只补装 web 层依赖）：
+
+```bash
+./serve.sh             # 默认 GPU_PY 模式：Q4_K_M 全层卸载，约 1.7GB 显存，端口 9931（gguf 需提前就位：从 gated 仓库下载或拷贝至 ~/.cache/llama-models/osmosis-mcp-1.7b.Q4_K_M.gguf，或 MODEL_PATH=/path/to.gguf 指定）
+./serve.sh --print-cmd # 只打印最终解析出的命令，不启动（运维/验收两用）
+```
+
+```bash
+# serve.sh 首次运行会自动按此配方创建 .gpu-venv（幂等，可手动执行）：
+uv venv .gpu-venv --python 3.12
+ln -sfn ~/silicon-memory/server/venv/lib/python3.12/site-packages/llama_cpp .gpu-venv/lib/python3.12/site-packages/llama_cpp
+uv pip install --python .gpu-venv/bin/python uvicorn fastapi pydantic-settings sse-starlette starlette-context diskcache jinja2 numpy
+```
+
+llama_cpp.server 与 C 版 llama-server 的差异/坑：**无 `/health` 端点**（就绪探针用 `/v1/models`）；**`n_ctx` 默认 2048**（模型训练 40960，不调大则大文件 400）；显存约 1.7GB（Q4_K_M + n_ctx 16384），可与 silicon-memory 常驻模型共存。
+
+### 兜底：C 构建 llama-server（CPU 基线）
+
+未探测到 silicon-memory CUDA wheel、显式 `C_BUILD=1` 或本地 gguf 缺失时走此路径（stderr 会打 CPU 基线警告）：
 
 ```bash
 # 任选其一安装 llama.cpp（需 CUDA 构建以用 GPU）
 # Arch: sudo pacman -S llama.cpp ；或源码 cmake -B build -DGGML_CUDA=ON && cmake --build build
 hf auth login          # Osmosis-Apply-1.7B 是 gated 仓库，需接受条件（仅首次下载需要）
-./serve.sh             # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显存，端口 9931（需 OpenSSL 构建 + HF_TOKEN）
-# 显存紧张：QUANT=Q4_K_M ./serve.sh（约 1.2GB；QUANT 仅在线模式有效）
-# 新机器免 token：MODEL_PATH=/path/to.gguf ./serve.sh（拷贝 gguf 即可，Apache-2.0 可自由拷贝）
-#   MODEL_PATH 模式默认纯 CPU；GPU 构建下用 GPU_LAYERS=99 MODEL_PATH=... ./serve.sh 启用 GPU
+C_BUILD=1 ./serve.sh   # 在线 -hf 模式：F16 GPU 全量卸载，约 4GB 显存，端口 9931（需 OpenSSL 构建 + HF_TOKEN）
+# 显存紧张：QUANT=Q4_K_M C_BUILD=1 ./serve.sh（约 1.2GB；QUANT 仅在线模式有效）
+# 新机器免 token：MODEL_PATH=/path/to.gguf C_BUILD=1 ./serve.sh（拷贝 gguf 即可，Apache-2.0 可自由拷贝）
+#   MODEL_PATH 模式默认纯 CPU；GPU 构建下用 GPU_LAYERS=99 MODEL_PATH=... C_BUILD=1 ./serve.sh 启用 GPU
 ```
 
 ## 使用协议
@@ -73,20 +93,6 @@ uv run python tests/e2e_live.py    # 端到端（需 serve.sh 已启动；真实
 
 实测基线（2026-12-11，RTX 5070 机器）：GPU（Q4_K_M 全层卸载）255 tok/s、单次 apply 约 5–7 秒；CPU 构建 39 tok/s。官方 binary_search 样例一次通过。
 注意：llama-server 的 Qwen3 模板会把输出划进 `reasoning_content`，server.py 已做双通道兼容；本地客户端 `trust_env=False` 不读代理 env。
-
-### GPU 推理（llama_cpp.server 共享模式，零系统安装）
-
-复用 silicon-memory venv 的 CUDA 版 llama_cpp wheel（自带 libggml-cuda + runtime，无需系统 toolkit），只补装 web 层依赖：
-
-```bash
-uv venv .gpu-venv --python 3.12
-ln -sfn ~/silicon-memory/server/venv/lib/python3.12/site-packages/llama_cpp .gpu-venv/lib/python3.12/site-packages/llama_cpp
-uv pip install --python .gpu-venv/bin/python uvicorn fastapi pydantic-settings sse-starlette starlette-context diskcache jinja2 numpy
-.gpu-venv/bin/python -m llama_cpp.server --model ~/.cache/llama-models/osmosis-mcp-1.7b.Q4_K_M.gguf \
-    --n_gpu_layers -1 --n_ctx 16384 --host 127.0.0.1 --port 9931
-```
-
-llama_cpp.server 与 C 版 llama-server 的差异/坑：**无 `/health` 端点**（就绪探针用 `/v1/models`）；**`n_ctx` 默认 2048**（模型训练 40960，不调大则大文件 400）；显存约 1.7GB（Q4_K_M + n_ctx 16384），可与 silicon-memory 常驻模型共存。
 
 1. **离线 A/B**：收集 20 次真实编辑（含 1 个大文件多 hunk 难例），Osmosis vs Relace Apply 3 vs 原生 edit，指标 = 编译/测试一次通过率
 2. **影子模式**：apply 跑但不落盘，与原生 edit 结果比对，攒成功率

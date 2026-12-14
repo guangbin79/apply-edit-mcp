@@ -26,4 +26,4 @@ echo "✓ skill 已链接到 ~/.config/opencode/skills/apply-edit"
 echo
 echo "剩余两步："
 echo "1. 把 examples/mcp.json 里的 mcp 段合并进 opencode.json（合并，勿覆盖现有配置）"
-echo "2. 安装 llama.cpp 后运行 ./serve.sh 启动推理服务"
+echo "2. 运行 ./serve.sh 启动推理服务（默认 GPU_PY 共享模式，复用 silicon-memory CUDA wheel；无 wheel 时回落 C 构建 llama-server，见 README）"
