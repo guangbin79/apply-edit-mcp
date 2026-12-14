@@ -938,7 +938,7 @@ def test_store_pre_image_threadsafe():
     def store(n: int) -> None:
         try:
             for _ in range(50):
-                server._store_pre_image(Path(f"/tmp/ocr-r1-{n}.py"), b"data")
+                server._store_pre_image(Path(f"/tmp/ocr-r1-{n}.py"), b"data", b"data")
         except Exception as e:  # noqa: BLE001 — 竞态探针须全收
             errors.append(e)
 
@@ -949,3 +949,94 @@ def test_store_pre_image_threadsafe():
         t.join()
     assert not errors
     assert len(server._pre_images) <= server.REVERT_LIMIT
+
+
+# ---- 模型退化输出三门＋撤销面加固（ag-92ec93：审计 1-6）----
+
+_DROP_F = server.FOLD_MARK
+_DROP_SNIPPET = f"{_DROP_F}\nline_10 = 10\nline_11 = CHANGED\nline_12 = 12\n{_DROP_F}"
+_DROP_ORIGINAL = "\n".join(f"line_{i} = {i}" for i in range(50)) + "\n"
+
+
+def test_fold_leak_echo_rejected(tmp_path, monkeypatch):
+    # A1 泄漏门：模型回显 snippet 本体（折叠行未展开进 merged）→ 写盘前干净失败、字节不变
+    p = tmp_path / "a.py"
+    p.write_text(_DROP_ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(_DROP_SNIPPET))
+    out = server.apply_edit(str(p), _DROP_SNIPPET)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "折叠标记" in out
+    assert repr(_DROP_F) in out and "改用小段原生编辑" in out
+    assert p.read_text() == _DROP_ORIGINAL
+
+
+def test_fold_leak_literal_in_original_passes(tmp_path, monkeypatch):
+    # A2/A5 同形豁免兼尾门或分支：原文自带裸折叠行、merged 保留该行、末内容行被替换 → APPLIED
+    original = "a = 1\n// ... existing code ...\nb = 2\n"
+    merged = "a = 1\n// ... existing code ...\nb = 22\n"
+    p = tmp_path / "a.py"
+    p.write_text(original)
+    snippet = f"{_DROP_F}\na = 1\nb = 22\n{_DROP_F}"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    out = server.apply_edit(str(p), snippet)
+    assert out.startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == merged  # 裸折叠行逐字节落盘
+
+
+def test_head_tail_drop_rejected(tmp_path, monkeypatch):
+    # A3/A4 头门＋尾门：锚行按序仍在但头/尾被静默截断 → 拦
+    assert _DROP_SNIPPET.splitlines()[-1].strip() == _DROP_F  # 前置：尾行必须是折叠行
+    lines = _DROP_ORIGINAL.splitlines()
+    p = tmp_path / "a.py"
+    p.write_text(_DROP_ORIGINAL)
+    # 丢头：自 line_10 起到尾（锚行全在、merged 首行≠原文首行）
+    head_drop = "\n".join(lines[10:11] + ["line_11 = CHANGED"] + lines[12:]) + "\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(head_drop))
+    out = server.apply_edit(str(p), _DROP_SNIPPET)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "折叠头部" in out
+    assert p.read_text() == _DROP_ORIGINAL
+    # 丢尾：line_0..line_30 且 line_11 改 CHANGED（merged 尾行≠原文尾行且≠末内容行）
+    tail_drop = "\n".join(lines[:11] + ["line_11 = CHANGED"] + lines[11:31]) + "\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(tail_drop))
+    out = server.apply_edit(str(p), _DROP_SNIPPET)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "折叠尾部" in out
+    assert p.read_text() == _DROP_ORIGINAL
+
+
+def test_half_file_middle_drop_rejected(tmp_path, monkeypatch):
+    # A6 半文件门：原文 100 行、头尾俱全、中段大块丢（merged×2 < 原文行数）→ 拦下静默截断
+    original = "\n".join(f"line_{i} = {i}" for i in range(100)) + "\n"
+    lines = original.splitlines()
+    f = server.FOLD_MARK
+    snippet = f"{f}\nline_49 = 49\nline_50 = CHANGED\nline_51 = 51\n{f}"
+    p = tmp_path / "a.py"
+    p.write_text(original)
+    merged = "\n".join(lines[:20] + ["line_49 = 49", "line_50 = CHANGED", "line_51 = 51"] + lines[81:]) + "\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    out = server.apply_edit(str(p), snippet)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "半文件" in out
+    assert "整文件重写" in out and p.read_text() == original
+
+
+def test_revert_refuses_external_modification(tmp_path, monkeypatch):
+    # A9 撤销外部修改门：apply→外部改写→revert 拒；同 token 二次 revert 仍拒（token 先扣）
+    p, tok = _apply_ok(tmp_path, monkeypatch)
+    p.write_text("external edit\n")
+    out = server.apply_edit(str(p), "snippet", revert_token=tok)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "外部修改" in out
+    assert "token 已消耗不可重试" in out
+    assert p.read_text() == "external edit\n"  # 外部内容保留
+    out2 = server.apply_edit(str(p), "snippet", revert_token=tok)
+    assert out2.startswith("[apply-edit-mcp] APPLY FAILED")
+    assert p.read_text() == "external edit\n"
+
+
+def test_revert_byte_budget_evicts(monkeypatch, tmp_path):
+    # A11 字节预算：REVERT_BYTES=150 → 120B+120B 逐最老；201B 单条自逐出＝表空 token 即刻失效
+    monkeypatch.setattr(server, "REVERT_BYTES", 150)
+    p = tmp_path / "b.py"
+    t1 = server._store_pre_image(p, b"a" * 120, b"")
+    assert server._pre_images[t1] == (p, b"a" * 120, b"")
+    t2 = server._store_pre_image(p, b"b" * 120, b"")
+    assert t1 not in server._pre_images and t2 in server._pre_images  # 120+120>150 → 前者被逐
+    t3 = server._store_pre_image(p, b"c" * 201, b"")
+    assert t3 not in server._pre_images and not server._pre_images  # 单条 201>150 自逐出＝表空

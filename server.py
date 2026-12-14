@@ -103,26 +103,33 @@ def _lock_for(key: str) -> threading.Lock:
         return _locks.setdefault(key, threading.Lock())
 
 
-# revert 撤销面：APPLIED 成功后的 pre-image 内存表（key=token, value=(path, 原文件字节)）；
-# 仅内存态——server 重启即全部失效（apply_edit docstring 声明的限制），64 条 FIFO 逐出防内存增长
+# revert 撤销面：APPLIED 成功后的 pre-image 内存表（key=token, value=(path, 原文件字节, apply 后写盘字节)）；
+# 仅内存态——server 重启即全部失效（apply_edit docstring 声明的限制），
+# 条数 64 FIFO＋字节预算 256MiB 双上限 FIFO 逐出防内存增长
 REVERT_LIMIT = 64
-_pre_images: dict[str, tuple[Path, bytes]] = {}
+REVERT_BYTES = 256 << 20
+_pre_images: dict[str, tuple[Path, bytes, bytes]] = {}
 _pre_images_lock = threading.Lock()  # 表锁：跨文件并发全互斥（per-file 锁只护同文件；锁序恒 file→pre_images，无死锁）
 _REJECT_TOKEN = "APPLY FAILED: revert_token 无效或已用（单次有效，撤销请以最新 APPLIED 返回的 token 重调）"
 
 
-def _store_pre_image(p: Path, raw: bytes) -> str:
+def _store_pre_image(p: Path, raw: bytes, post: bytes) -> str:
     tok = uuid.uuid4().hex[:8]
     with _pre_images_lock:
-        _pre_images[tok] = (p, raw)
-        while len(_pre_images) > REVERT_LIMIT:
-            del _pre_images[next(iter(_pre_images))]  # dict 保插入序 → 首键即最老（FIFO）
+        _pre_images[tok] = (p, raw, post)
+        total = sum(len(v[1]) + len(v[2]) for v in _pre_images.values())
+        while _pre_images and (len(_pre_images) > REVERT_LIMIT or total > REVERT_BYTES):
+            # dict 保插入序 → 首键即最老（FIFO）；表空卫哨防 next(iter) StopIteration。
+            # 单条超字节预算会把刚入表的自己逐出＝token 即刻失效
+            k, v = next(iter(_pre_images.items()))
+            del _pre_images[k]
+            total -= len(v[1]) + len(v[2])
     return tok
 
 
 def _revert(path: str, revert_token: str) -> str:
-    """撤销路：token 与 path 双命中 → 同文件锁内原子写回 pre-image 并清除 token；
-    未知/已用/路径不符统一拒（不区分、不枚举有效 token，防探测）。"""
+    """撤销路：token 与 path 双命中 → 同文件锁内复核后原子写回 pre-image 并清除 token；
+    apply 后被外部改写即拒（现文件原样保留）；未知/已用/路径不符统一拒（不区分、不枚举有效 token，防探测）。"""
     p = Path(path).expanduser().resolve()
     entry = _pre_images.get(revert_token)  # 快速路：GIL 下 dict.get 原子；权威判定在锁内复核
     if entry is None or entry[0] != p:
@@ -136,6 +143,11 @@ def _revert(path: str, revert_token: str) -> str:
             current = p.read_bytes()
         except OSError as e:
             return f"APPLY FAILED: 撤销读取现文件失败 {e}（未写盘；token 已消耗不可重试，请以当前文件状态重新编辑）"
+        if current != entry[2]:  # apply 后被外部改写：撤销拒绝覆盖外部修改，现文件原样保留
+            return (
+                "APPLY FAILED: 现文件与该次 apply 写盘字节不一致（apply 后被外部修改），"
+                "撤销拒绝覆盖外部修改，现文件原样保留；token 已消耗不可重试，请基于当前文件状态重新编辑"
+            )
         try:
             atomic_write(p, entry[1])
         except OSError as e:
@@ -273,15 +285,8 @@ def anchor_missing(merged: str, edit_snippet: str) -> list[str]:
     return [want for want in anchors if not any(have == want for have in stream)]
 
 
-def context_missing(original: str, edit_snippet: str) -> list[list[str]]:
-    """入口校验：协议 snippet 中两侧皆折叠标记的内容组必须至少含一行原文行。
-
-    分组按折叠标记夹段，空行不计入组内判定；纯删除（组内无内容行）不违规；
-    触及 snippet 首尾（无首/尾折叠）的组豁免。返回违规组的原始行（供报文 repr 定位）。
-    """
-    if FOLD_MARK not in edit_snippet:  # 非协议 snippet，不校验
-        return []
-    orig = set(original.splitlines())
+def _fold_groups(edit_snippet: str) -> list[list[str]]:
+    """折叠标记夹段分组：返回已收组（相邻折叠标记之间的行，含空行）；首段尾段不入组。"""
     groups: list[list[str]] = []
     cur: list[str] = []
     folded = False  # 首个折叠标记前是 snippet 首段，豁免
@@ -293,9 +298,20 @@ def context_missing(original: str, edit_snippet: str) -> list[list[str]]:
             folded = True
         else:
             cur.append(ln)
-    # 尾段触及 snippet 尾不查；只查已收组的双折叠夹段：有内容行且无一存在于原文 → 违规
+    return groups  # 尾段（末折叠标记之后）不入组
+
+
+def context_missing(original: str, edit_snippet: str) -> list[list[str]]:
+    """入口校验：协议 snippet 中两侧皆折叠标记的内容组必须至少含一行原文行。
+
+    分组按折叠标记夹段，空行不计入组内判定；纯删除（组内无内容行）不违规；
+    触及 snippet 首尾（无首/尾折叠）的组豁免。返回违规组的原始行（供报文 repr 定位）。
+    """
+    if FOLD_MARK not in edit_snippet:  # 非协议 snippet，不校验
+        return []
+    orig = set(original.splitlines())
     return [
-        g for g in groups
+        g for g in _fold_groups(edit_snippet)
         if any(ln.strip() for ln in g) and not any(ln in orig for ln in g if ln.strip())
     ]
 
@@ -356,9 +372,11 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "", revert_token: 
       - 多处修改合并为一个 snippet（多 hunk 合一），不带 <edit> 标签，只给片段本体
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
     revert_token: 可选撤销令牌（缺省空串＝普通 apply，不影响既有语义）——传最新 APPLIED
-      头部返回的 revert_token 且 path 与该次相同 → 同文件锁内原子写回该次 apply 前字节，
-      返回 REVERTED + 撤销 diff，token 单次有效（用后即清）。仅内存态：server 重启全部
-      失效；容量 64 条 FIFO 逐出。未知/已用/路径不符一律统一拒（不枚举有效 token，防探测）。
+      头部返回的 revert_token 且 path 与该次相同 → 走撤销路（edit_snippet/check_cmd 被忽略），
+      同文件锁内原子写回该次 apply 前字节，返回 REVERTED + 撤销 diff，token 单次有效（用后即清）。
+      撤销拒绝覆盖 apply 后的外部修改：现文件与该次写盘字节不一致即拒，现文件原样保留。
+      仅内存态：server 重启全部失效；容量 64 条 FIFO＋字节预算逐出（大文件 token 可能即刻失效）。
+      未知/已用/路径不符一律统一拒（不枚举有效 token，防探测）。
     返回统一带 [apply-edit-mcp] 前缀的 unified diff（超长头部截断并显式标记）+ 验收结果；
     失败时原文件字节不变。每次调用向 stderr 写一行审计（ts/dur/path/check_cmd/outcome）。
     连续失败按 apply-edit skill 路由表回退原生 edit 或整文件重写，勿原样重试。
@@ -445,6 +463,46 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
                 "APPLY FAILED: 合并结果缺失 snippet 锚定行（按序子序列校验未过），原文件未改动。缺失行: "
                 + repr(missing)
             )
+        # ---- 模型退化输出三门（ag-92ec93）：回显泄漏/丢头尾/半文件，均在写盘前干净失败 ----
+        orig_lines = original.splitlines()
+        merged_lines = merged.splitlines()
+        orig_set = set(orig_lines)
+        leaks = [ln for ln in merged_lines if FOLD_LINE_RE.match(ln) and ln not in orig_set]
+        if leaks:  # 原文自带的字面折叠行（同形守卫语义）不算泄漏
+            return (
+                "APPLY FAILED: 合并结果泄漏折叠标记（模型回显 snippet 本体，折叠行未展开进合并结果）。"
+                f"泄漏行: {leaks[:3]!r}。改道提示：改用小段原生编辑。"
+            )
+        # 激活范围：折叠 snippet 且非纯删除（组全空＝纯删除豁免）；非折叠 snippet 组恒空＝三门全不激活
+        groups = _fold_groups(edit_snippet)
+        if groups and any(any(ln.strip() for ln in g) for g in groups):
+            snippet_lines = edit_snippet.splitlines()
+            # 头门：首行折叠＝原文首行必被折叠保留，严格相等无或分支（换首行请勿折叠头部）
+            if snippet_lines[0].strip() == FOLD_MARK and (not merged_lines or merged_lines[0] != orig_lines[0]):
+                return (
+                    "APPLY FAILED: 合并结果丢失折叠头部（snippet 首行折叠＝原文首行必保留在合并结果首行），"
+                    "疑似静默截断，原文件未改动"
+                )
+            if snippet_lines[-1].strip() == FOLD_MARK:
+                # 末内容行与 anchor_missing 锚行同口径：非空非折叠行
+                last_content = next(
+                    (ln for ln in reversed(snippet_lines) if ln.strip() and ln.strip() != FOLD_MARK), None
+                )
+                # 或分支只承载末行被替换的合法场景；替换行与原文某行逐字巧合会被误拒，极端副作用可接受
+                tail_ok = bool(merged_lines) and (
+                    merged_lines[-1] == orig_lines[-1]
+                    or (last_content is not None and merged_lines[-1] == last_content and last_content not in orig_set)
+                )
+                if not tail_ok:
+                    return (
+                        "APPLY FAILED: 合并结果丢失折叠尾部（snippet 尾行折叠＝原文尾行或替换后的末内容行必保留），"
+                        "疑似静默截断，原文件未改动"
+                    )
+            if len(merged_lines) * 2 < len(orig_lines):
+                return (
+                    f"APPLY FAILED: 合并结果疑似半文件（{len(merged_lines)} 行×2 < 原文 {len(orig_lines)} 行，"
+                    "折叠 snippet 下中段大块被静默丢弃）。大幅删减请改用整文件重写"
+                )
         if merged == original:
             return "NOOP: 合并结果与原文件逐字一致"
 
@@ -457,10 +515,11 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
             )
 
         diff = make_diff(p.name, original, merged)
+        post = merged.encode("utf-8")  # 与 atomic_write 同源：撤销路外部修改复核的基准字节
         try:
             if p.read_bytes() != raw:  # 推理期间被外部修改，拒绝基于陈旧原文覆盖
                 return "APPLY FAILED: 文件在编辑期间被外部修改，原样保留外部版本，请重读后再试"
-            atomic_write(p, merged.encode("utf-8"))
+            atomic_write(p, post)
         except OSError as e:
             return f"APPLY FAILED: 写盘失败 {e}（原子写，原文件未受影响）"
 
@@ -502,7 +561,7 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
             n_lines = sum(1 for ln in edit_snippet.splitlines() if ln.strip())
             if n_lines > 40:
                 head += f"\n提示：snippet 未折叠且内容 {n_lines} 行——40 行为单次合并实测可靠上限，建议拆多次顺序 apply"
-        tok = _store_pre_image(p, raw)  # APPLIED 才产 token：CHECK FAILED/NOOP/失败路不入表
+        tok = _store_pre_image(p, raw, post)  # APPLIED 才产 token：CHECK FAILED/NOOP/失败路不入表
         return f"{head}\nrevert_token={tok}（撤销：同 path 传 revert_token 重调）\n{clip_head(diff)}"
 
 
