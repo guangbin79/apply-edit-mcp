@@ -436,7 +436,21 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
                     return f"CRITICAL: 验收失败且回滚写盘出错 {e}，请立即人工核对 {p}\n{clip_head(diff)}"
                 return f"CHECK FAILED: 已回滚，原文件字节不变\n--- 验收输出 ---\n{clip_tail(output)}\n--- 被回滚的 diff ---\n{clip_head(diff)}"
 
-        return f"APPLIED{'（未提供 check_cmd，请主模型评审下方 diff）' if not check_cmd else '，验收通过'}\n{clip_head(diff)}"
+        # APPLIED 头部组装：无 check_cmd 且变更行 >20 → 醒目警告替换原文案；非折叠 snippet
+        # 内容行 >40 → advisory（纯提示，不影响判拒）。40/20 为单次合并实测可靠阈值。
+        head = f"APPLIED{'，验收通过' if check_cmd else '（未提供 check_cmd，请主模型评审下方 diff）'}"
+        if not check_cmd:
+            changed = sum(
+                1 for ln in diff.splitlines()
+                if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+            )
+            if changed > 20:
+                head = f"APPLIED\n⚠ 未提供 check_cmd：本改动约 {changed} 行无验收网，强烈建议带 check_cmd 重发或立即逐行评审"
+        if FOLD_MARK not in edit_snippet:
+            n_lines = sum(1 for ln in edit_snippet.splitlines() if ln.strip())
+            if n_lines > 40:
+                head += f"\n提示：snippet 未折叠且内容 {n_lines} 行——40 行为单次合并实测可靠上限，建议拆多次顺序 apply"
+        return f"{head}\n{clip_head(diff)}"
 
 
 def main() -> None:

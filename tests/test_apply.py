@@ -747,3 +747,44 @@ def test_fold_variant_accepted_and_canonical(tmp_path, monkeypatch, fold):
     assert seen["snippet"] == (
         f"{indent}{server.FOLD_MARK}\ndef f():\n    a = 1\n    b = 22\n    return -1\n{indent}{server.FOLD_MARK}\n"
     )  # 送推理的 snippet 已 canonical（缩进保留）
+
+
+# ---------- 响应增强：大 snippet advisory + 无 check_cmd 醒目警告（ag-3a4111）----------
+
+
+def test_advisory_pins_content_line_threshold(tmp_path, monkeypatch):
+    # A4：非折叠 snippet 内容行 41 >40 → advisory 含「拆多次顺序 apply」；40/39 不含（40＝单次合并可靠上限）
+    for n_lines, want in ((41, True), (40, False), (39, False)):
+        p = tmp_path / "a.py"
+        p.write_text("old\n")
+        snippet = "\n".join(f"line_{i} = {i}" for i in range(n_lines))
+        monkeypatch.setattr(server, "request_merge", lambda o, e: resp("brand_new_content\n"))
+        out = server.apply_edit(str(p), snippet)
+        assert out.startswith("[apply-edit-mcp] APPLIED")
+        assert ("拆多次顺序 apply" in out) is want, f"n_lines={n_lines}"
+        if want:
+            assert "40 行为单次合并实测可靠上限" in out
+
+
+def test_warning_pins_changed_line_threshold(tmp_path, monkeypatch):
+    # A5：无 check_cmd 且 diff 变更行（+/-，不含 +++/--- 头）>20 → ⚠ 警告带行数；20/19 → 原文案
+    for changed, want in ((21, True), (20, False), (19, False)):
+        n_old = changed // 2  # 原文 n_old 行 → merged changed-n_old 行，全行替换＝恰好 changed 变更行
+        p = tmp_path / "a.py"
+        p.write_text("\n".join(f"a{i} = {i}" for i in range(n_old)) + "\n")
+        merged = "\n".join(f"b{i} = {i}" for i in range(changed - n_old)) + "\n"
+        monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+        out = server.apply_edit(str(p), "snippet")
+        assert out.startswith("[apply-edit-mcp] APPLIED")
+        assert ("⚠" in out and "无验收网" in out and f"约 {changed} 行" in out) is want, f"changed={changed}"
+        if not want:
+            assert "（未提供 check_cmd，请主模型评审下方 diff）" in out
+
+
+def test_warning_never_on_check_cmd_path(tmp_path, monkeypatch):
+    # 大变更 + 有 check_cmd → 头部保持「验收通过」，警告不出现（阈值只管无验收网的路）
+    p = tmp_path / "a.py"
+    p.write_text("old\n")
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("\n".join(f"b{i}" for i in range(30)) + "\n"))
+    out = server.apply_edit(str(p), "snippet", check_cmd="true")
+    assert "验收通过" in out and "⚠" not in out
