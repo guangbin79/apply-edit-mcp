@@ -207,6 +207,33 @@ def anchor_missing(merged: str, edit_snippet: str) -> list[str]:
     return [want for want in anchors if not any(have == want for have in stream)]
 
 
+def context_missing(original: str, edit_snippet: str) -> list[list[str]]:
+    """入口校验：协议 snippet 中两侧皆折叠标记的内容组必须至少含一行原文行。
+
+    分组按折叠标记夹段，空行不计入组内判定；纯删除（组内无内容行）不违规；
+    触及 snippet 首尾（无首/尾折叠）的组豁免。返回违规组的原始行（供报文 repr 定位）。
+    """
+    if FOLD_MARK not in edit_snippet:  # 非协议 snippet，不校验
+        return []
+    orig = set(original.splitlines())
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    folded = False  # 首个折叠标记前是 snippet 首段，豁免
+    for ln in edit_snippet.splitlines():
+        if ln.strip() == FOLD_MARK:
+            if folded:
+                groups.append(cur)
+            cur = []
+            folded = True
+        else:
+            cur.append(ln)
+    # 尾段触及 snippet 尾不查；只查已收组的双折叠夹段：有内容行且无一存在于原文 → 违规
+    return [
+        g for g in groups
+        if any(ln.strip() for ln in g) and not any(ln in orig for ln in g if ln.strip())
+    ]
+
+
 def make_diff(path: str, old: str, new: str) -> str:
     return "".join(
         difflib.unified_diff(
@@ -288,6 +315,19 @@ def _apply_edit(path: str, edit_snippet: str, check_cmd: str) -> str:
                 f"APPLY FAILED: 内容含 chatml 控制符 {tok}，会被服务端截断重组 prompt；"
                 "请改用原生小段编辑"
             )
+
+    missing_ctx = context_missing(original, edit_snippet)  # 入口拦：省一次注定复读的推理
+    if missing_ctx:
+        shown = [
+            repr(g[:3] + ([f"...（组共 {len(g)} 行）"] if len(g) > 3 else []))
+            for g in missing_ctx
+        ]
+        return (
+            "APPLY FAILED: edit_snippet 缺上下文行（入口校验，未调推理）：折叠标记之间的内容组"
+            "不含任何原文行，合并注定复读原文。违规组: " + "; ".join(shown)
+            + "。修复指导：变更处两侧各带 1–3 行原文行（上下文行），形如 折叠行/上下文行/变更行/上下文行/折叠行。"
+            "豁免：文件首尾折叠可省，触及首尾的组不受此限。"
+        )
 
     with _lock_for(str(p)):  # 同文件串行，防并发丢失更新/回滚互抹
         try:

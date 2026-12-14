@@ -177,8 +177,9 @@ def test_pick_content_fallback():
 
 
 # ---- 锚定校验（ag-f62a00：复读原文曾致静默假成功）----
+# 注意：snippet 须含原文上下文行，否则被入口上下文行校验（ag-ca9134）先拦，到不了锚定段
 
-FOLDED = "// ... existing code ...\n    return 42\n// ... existing code ..."
+FOLDED = "// ... existing code ...\n    # TODO\n    return 42\n// ... existing code ..."
 
 
 def test_anchor_echo_original_fails(tmp_path, monkeypatch):
@@ -193,11 +194,13 @@ def test_anchor_echo_original_fails(tmp_path, monkeypatch):
 
 
 def test_anchor_out_of_order_fails(tmp_path, monkeypatch):
-    # 锚定行全部存在但乱序 → 子序列判定拦截
+    # 锚定行全部存在但乱序 → 子序列判定拦截（带上下文行过入口校验，打到锚定段）
     p = tmp_path / "a.py"
     p.write_text(ORIGINAL)
-    snippet = "// ... existing code ...\nfirst = 1\nsecond = 2\n// ... existing code ..."
-    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("second = 2\nfirst = 1\n"))
+    snippet = (
+        "// ... existing code ...\n    # TODO\nsecond = 2\nfirst = 1\n// ... existing code ..."
+    )
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("second = 2\n    # TODO\nfirst = 1\n"))
     out = server.apply_edit(str(p), snippet)
     assert out.startswith("[apply-edit-mcp] APPLY FAILED") and repr("second = 2") in out
     assert p.read_text() == ORIGINAL
@@ -205,11 +208,11 @@ def test_anchor_out_of_order_fails(tmp_path, monkeypatch):
 
 def test_anchor_correct_merge_applies(tmp_path, monkeypatch):
     p = tmp_path / "a.py"
-    p.write_text("first = 0\n")
-    snippet = "// ... existing code ...\nfirst = 1\n// ... existing code ..."
-    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("first = 1\n"))
+    p.write_text("a = 0\nfirst = 0\n")
+    snippet = "// ... existing code ...\na = 0\nfirst = 1\n// ... existing code ..."
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a = 0\nfirst = 1\n"))
     assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
-    assert p.read_text() == "first = 1\n"
+    assert p.read_text() == "a = 0\nfirst = 1\n"
 
 
 def test_diff_truncation_is_marked(tmp_path, monkeypatch):
@@ -490,3 +493,76 @@ def test_start_cmd_invoked_when_backend_dead(tmp_path, monkeypatch):
     out = server.apply_edit(str(p), "snippet")
     assert "APPLY FAILED: 推理服务错误 APIConnectionError" in out  # 复活→留守
     assert not fatal and p.read_text() == ORIGINAL and sp_run == ["echo pull-up"]
+
+
+# ---- 入口上下文行校验（ag-ca9134：无上下文 snippet 注定复读，调推理前拦截）----
+
+ENTRY_BAD = "// ... existing code ...\nbrand_new_line = 1\n// ... existing code ..."
+
+
+def test_entry_no_context_group_blocks_before_inference(tmp_path, monkeypatch):
+    # 双折叠夹组全为新行 → 入口 APPLY FAILED，零推理调用（fail-fast 铁证）
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    called = []
+    monkeypatch.setattr(server, "request_merge", lambda o, e: called.append(1) or "")
+    out = server.apply_edit(str(p), ENTRY_BAD)
+    assert out.startswith("[apply-edit-mcp] APPLY FAILED") and "上下文行" in out
+    assert not called
+    assert p.read_text() == ORIGINAL
+
+
+def test_entry_message_has_three_elements(tmp_path, monkeypatch):
+    # 报文三要素：字样「上下文行」＋违规组 repr 引用＋「1–3 行」修复指导
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(ORIGINAL))
+    out = server.apply_edit(str(p), ENTRY_BAD)
+    assert "上下文行" in out
+    assert repr("brand_new_line = 1") in out
+    assert "1–3 行" in out
+    assert "豁免" in out  # 文件首尾折叠可省的说明
+
+
+def test_entry_group_with_original_line_passes(tmp_path, monkeypatch):
+    # 组内含一行原文存在的行（    # TODO）→ 放行
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    snippet = "// ... existing code ...\n    # TODO\n    return 42\n// ... existing code ..."
+    merged = "def f():\n    # TODO\n    return 42\n\nprint(f())\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == merged
+
+
+def test_entry_head_tail_groups_exempt(tmp_path, monkeypatch):
+    # 触及文件首（无首折叠）/尾（无尾折叠）的组全为新行 → 豁免放行
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    snippet = (
+        "def g():\n    pass\n// ... existing code ...\n    return -1\n"
+        "// ... existing code ...\nprint(g())"
+    )
+    merged = "def g():\n    pass\n" + ORIGINAL + "print(g())\n"
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp(merged))
+    assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == merged
+
+
+def test_entry_pure_deletion_group_passes(tmp_path, monkeypatch):
+    # 双折叠间只有空行＝组内无内容行（纯删除语义）→ 不违规放行
+    p = tmp_path / "a.py"
+    p.write_text("a\nb\nc\n")
+    snippet = "// ... existing code ...\n\n// ... existing code ..."
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("a\n"))
+    assert server.apply_edit(str(p), snippet).startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == "a\n"
+
+
+def test_entry_no_fold_snippet_skipped(tmp_path, monkeypatch):
+    # 无折叠标记＝非协议 snippet → 入口不校验，放行
+    p = tmp_path / "a.py"
+    p.write_text(ORIGINAL)
+    monkeypatch.setattr(server, "request_merge", lambda o, e: resp("totally\nunrelated\n"))
+    assert server.apply_edit(str(p), "snippet").startswith("[apply-edit-mcp] APPLIED")
+    assert p.read_text() == "totally\nunrelated\n"
