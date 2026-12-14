@@ -271,10 +271,15 @@ def apply_edit(path: str, edit_snippet: str, check_cmd: str = "") -> str:
     """把主模型产出的 lazy edit snippet 忠实应用到文件。
 
     path: 目标文件绝对路径（无工作区约束，信任边界在调用方，勿指向敏感文件）。
-    edit_snippet: <edit> 格式的编辑片段（含上下文锚定行）。
+    edit_snippet: 编辑片段，迷你契约——
+      - 未改动行折叠为字面量 `// ... existing code ...`（任何语言同一标记）
+      - 每处变更上下各带 1–3 行未改动上下文作锚（入口强制校验，双折叠夹变更即拒）；
+        文件首尾折叠可省
+      - 多处修改合并为一个 snippet（多 hunk 合一），不带 <edit> 标签，只给片段本体
     check_cmd: 可选，调用方提供的验收命令（如 'ruff check . && pytest'），非零即回滚。
     返回统一带 [apply-edit-mcp] 前缀的 unified diff（超长头部截断并显式标记）+ 验收结果；
     失败时原文件字节不变。每次调用向 stderr 写一行审计（ts/dur/path/check_cmd/outcome）。
+    连续失败按 apply-edit skill 路由表回退原生 edit 或整文件重写，勿原样重试。
     """
     t0 = time.monotonic()
     try:

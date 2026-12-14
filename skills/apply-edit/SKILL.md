@@ -13,6 +13,7 @@ description: 大文件/多 hunk 编辑时，产出 lazy edit snippet 并调用 a
 |---|---|
 | ≤20 行、单点、精确字符串可定位 | 原生 `edit` 工具（默认） |
 | 大文件、多处修改、exact-match 反复失败 | **`apply_edit`**（本工具） |
+| snippet 双折叠夹变更（缺上下文锚行） | `apply_edit` 入口强制拒收：变更处两侧各带 1–3 行上下文行再发（首尾折叠可省） |
 | 非局部重构、过半内容要变 | 直接整文件重写，不用 apply |
 | 连续 2 次 APPLY FAILED | 本文件本轮停用 apply，回退原生 edit 或重写 |
 

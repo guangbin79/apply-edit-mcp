@@ -19,7 +19,8 @@ export default {
     const log = (obj) => {
       try {
         mkdirSync(DIR, { recursive: true });
-        appendFileSync(`${DIR}/log.jsonl`, JSON.stringify({ t: new Date().toISOString(), ...obj }) + "\n");
+        // corr 关联键＝file 路径（无 file 的事件不带），同文件多次事件可串成一条链
+        appendFileSync(`${DIR}/log.jsonl`, JSON.stringify({ t: new Date().toISOString(), corr: obj.file || undefined, ...obj }) + "\n");
       } catch { /* 日志 best-effort */ }
     };
     const lines = (s) => (typeof s === "string" && s ? s.split("\n").length : 0);
@@ -43,14 +44,17 @@ export default {
           log({ kind: "block-large", file, lines: n });
           throw new Error(
             `[apply-edit-router] 编辑 ${n} 行超 ${MAX_LINES} 行阈值：请改用 apply_edit` +
-            `（lazy edit snippet，尽量带 check_cmd），格式见 apply-edit skill。豁免 APPLY_ROUTER_OFF=1`,
+            `（lazy edit snippet：未改动行折叠为字面量 \`// ... existing code ...\`，` +
+            `每处变更上下各带 1–3 行未改动上下文，多 hunk 合一 snippet，尽量带 check_cmd）。` +
+            `连续失败回退原生编辑。豁免 APPLY_ROUTER_OFF=1`,
           );
         }
         if ((fails.get(file) || 0) >= MAX_FAILS) {
           log({ kind: "block-streak", file });
           throw new Error(
             `[apply-edit-router] ${file} 原生 edit 连续 ${MAX_FAILS} 次未命中：停止原样重试，` +
-            `改用 apply_edit（语义定位；走一次 apply_edit 即解锁本文件）。`,
+            `改用 apply_edit（语义定位：未改动行折叠为 \`// ... existing code ...\`，` +
+            `变更处上下各带 1–3 行未改动上下文；走一次 apply_edit 即解锁本文件）。`,
           );
         }
       } catch (e) {
