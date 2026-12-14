@@ -107,14 +107,16 @@ def _lock_for(key: str) -> threading.Lock:
 # 仅内存态——server 重启即全部失效（apply_edit docstring 声明的限制），64 条 FIFO 逐出防内存增长
 REVERT_LIMIT = 64
 _pre_images: dict[str, tuple[Path, bytes]] = {}
+_pre_images_lock = threading.Lock()  # 表锁：跨文件并发全互斥（per-file 锁只护同文件；锁序恒 file→pre_images，无死锁）
 _REJECT_TOKEN = "APPLY FAILED: revert_token 无效或已用（单次有效，撤销请以最新 APPLIED 返回的 token 重调）"
 
 
 def _store_pre_image(p: Path, raw: bytes) -> str:
     tok = uuid.uuid4().hex[:8]
-    _pre_images[tok] = (p, raw)
-    while len(_pre_images) > REVERT_LIMIT:
-        del _pre_images[next(iter(_pre_images))]  # dict 保插入序 → 首键即最老（FIFO）
+    with _pre_images_lock:
+        _pre_images[tok] = (p, raw)
+        while len(_pre_images) > REVERT_LIMIT:
+            del _pre_images[next(iter(_pre_images))]  # dict 保插入序 → 首键即最老（FIFO）
     return tok
 
 
@@ -122,18 +124,22 @@ def _revert(path: str, revert_token: str) -> str:
     """撤销路：token 与 path 双命中 → 同文件锁内原子写回 pre-image 并清除 token；
     未知/已用/路径不符统一拒（不区分、不枚举有效 token，防探测）。"""
     p = Path(path).expanduser().resolve()
-    entry = _pre_images.get(revert_token)
+    entry = _pre_images.get(revert_token)  # 快速路：GIL 下 dict.get 原子；权威判定在锁内复核
     if entry is None or entry[0] != p:
         return _REJECT_TOKEN
     with _lock_for(str(p)):
-        if _pre_images.get(revert_token) is not entry:  # 并发同 token 双撤：锁内复核，先到先得
-            return _REJECT_TOKEN
+        with _pre_images_lock:
+            if _pre_images.get(revert_token) is not entry:  # 并发同 token 双撤/已被逐出：表锁内复核
+                return _REJECT_TOKEN
+            del _pre_images[revert_token]  # 先扣 token（单次有效）：与逐出同锁，竞态不可能
         try:
             current = p.read_bytes()
+        except OSError as e:
+            return f"APPLY FAILED: 撤销读取现文件失败 {e}（未写盘）"
+        try:
             atomic_write(p, entry[1])
         except OSError as e:
             return f"APPLY FAILED: 撤销写盘失败 {e}（原子写，原文件未受影响）"
-        del _pre_images[revert_token]
     diff = make_diff(p.name, current.decode("utf-8", "replace"), entry[1].decode("utf-8", "replace"))
     return f"REVERTED: 已写回撤销前字节（{p}）\n{clip_head(diff)}"
 

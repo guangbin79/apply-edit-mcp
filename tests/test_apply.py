@@ -2,6 +2,7 @@ import importlib.util
 import json
 import re
 import stat
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -928,3 +929,23 @@ def test_reverted_audit_line(tmp_path, monkeypatch, capsys):
     assert out.startswith("[apply-edit-mcp] REVERTED")
     line = _audit_line(capsys)
     assert "outcome=REVERTED" in line and f"path={str(p)!r}" in line
+
+
+def test_store_pre_image_threadsafe():
+    # ocr R1 回归：跨文件并发存取互不互斥（per-file 锁护不到共享表），逐出竞态曾可 KeyError
+    errors: list[Exception] = []
+
+    def store(n: int) -> None:
+        try:
+            for _ in range(50):
+                server._store_pre_image(Path(f"/tmp/ocr-r1-{n}.py"), b"data")
+        except Exception as e:  # noqa: BLE001 — 竞态探针须全收
+            errors.append(e)
+
+    threads = [threading.Thread(target=store, args=(i,)) for i in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(server._pre_images) <= server.REVERT_LIMIT
