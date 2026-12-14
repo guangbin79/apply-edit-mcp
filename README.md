@@ -28,7 +28,9 @@ git clone <本仓> && cd apply-edit-mcp
 
 ### 安装推理服务（默认 GPU_PY：llama_cpp.server 共享模式，零系统安装）
 
-默认路线复用 silicon-memory venv 的 CUDA 版 llama_cpp wheel（自带 libggml-cuda + runtime，无需系统 toolkit），serve.sh 自动探测并幂等兜建 .gpu-venv（wheel 软链复用，只补装 web 层依赖）：
+默认路线用 CUDA 版 llama_cpp wheel（自带 libggml-cuda + runtime，无需系统 toolkit）。serve.sh 按优先级解析 wheel 源（解析结果经 stderr 提示，`--print-cmd` 可查看）：① `.gpu-venv` 内已有可用 llama_cpp（import 实证，悬空 symlink 不算）→ 直接用；② 共享源软链复用 `~/silicon-memory/server/venv/lib/python3.*/site-packages/llama_cpp`（机会性借用，非硬依赖）；③ 自装成为所有者：默认取项目间共享轮子缓存 `~/.local/backups/llama_cpp_python-*.whl`（`GPU_WHEEL=<whl 路径或 URL>` 可覆盖）`uv pip install` 进 `.gpu-venv`；④ 全无 → 落 C 兜底（CPU 基线）。
+
+所有者/借用者语义（与 silicon-memory install.sh 4b 同构）：谁先装谁物理持有 CUDA wheel（缓存于 `~/.local/backups/` 供项目间共享），后装方经 serve.sh 借用（②软链/③自装），双向同构。
 
 ```bash
 ./serve.sh             # 默认 GPU_PY 模式：Q4_K_M 全层卸载，约 1.7GB 显存，端口 9931（gguf 需提前就位：从 gated 仓库下载或拷贝至 ~/.cache/llama-models/osmosis-mcp-1.7b.Q4_K_M.gguf，或 MODEL_PATH=/path/to.gguf 指定）
@@ -36,7 +38,7 @@ git clone <本仓> && cd apply-edit-mcp
 ```
 
 ```bash
-# serve.sh 首次运行会自动按此配方创建 .gpu-venv（幂等，可手动执行）：
+# ② 共享源路径下 serve.sh 首次运行自动按此配方创建 .gpu-venv（幂等；venv python 版本跟随 wheel，漂移自动重建）：
 uv venv .gpu-venv --python 3.12
 ln -sfn ~/silicon-memory/server/venv/lib/python3.12/site-packages/llama_cpp .gpu-venv/lib/python3.12/site-packages/llama_cpp
 uv pip install --python .gpu-venv/bin/python uvicorn fastapi pydantic-settings sse-starlette starlette-context diskcache jinja2 numpy
@@ -46,7 +48,7 @@ llama_cpp.server 与 C 版 llama-server 的差异/坑：**无 `/health` 端点**
 
 ### 兜底：C 构建 llama-server（CPU 基线）
 
-未探测到 silicon-memory CUDA wheel、显式 `C_BUILD=1` 或本地 gguf 缺失时走此路径（stderr 会打 CPU 基线警告）：
+①②③ wheel 源均无、显式 `C_BUILD=1` 或本地 gguf 缺失时走此路径（stderr 会打 CPU 基线警告）：
 
 ```bash
 # 任选其一安装 llama.cpp（需 CUDA 构建以用 GPU）
